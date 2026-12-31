@@ -78,7 +78,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:var(--ink);color:var(-
 h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:-.02em;
   background:linear-gradient(180deg,#fff 30%,#8fb4ff);-webkit-background-clip:text;background-clip:text;color:transparent}
 .sub{margin:0 0 18px;color:var(--muted);font-size:13px;letter-spacing:.04em;max-width:56ch}
-.levels{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px;margin:0 0 18px}
+.levels{display:block;margin:0 0 6px}
 .card{position:relative;text-align:left;padding:12px 13px 13px;border-radius:14px;cursor:pointer;
   background:rgba(18,26,44,.72);border:1px solid rgba(120,155,235,.22);color:var(--paper);
   transition:transform .16s ease,border-color .16s ease,background .16s ease;overflow:hidden}
@@ -89,6 +89,19 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
 .card .best{display:block;margin-top:8px;font-size:10px;letter-spacing:.1em;color:#7fe6d6;text-transform:uppercase}
 .card .swatch{position:absolute;right:-18px;top:-18px;width:56px;height:56px;border-radius:50%;
   filter:blur(6px);opacity:.75}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
+.chip{background:rgba(255,255,255,.05);border:1px solid rgba(120,155,235,.25);color:var(--muted);
+  border-radius:9px;padding:6px 9px;font-size:11px;cursor:pointer;letter-spacing:.04em}
+.chip.on{background:linear-gradient(160deg,var(--blue),#1b45b8);color:#fff;border-color:transparent}
+.lvlgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(86px,1fr));gap:7px}
+.lvl{position:relative;text-align:left;padding:8px 9px;border-radius:10px;cursor:pointer;overflow:hidden;
+  background:rgba(18,26,44,.72);border:1px solid rgba(120,155,235,.2);color:var(--paper)}
+.lvl:hover{border-color:rgba(120,170,255,.65)}
+.lvl.sel{border-color:var(--turq);box-shadow:inset 0 0 0 1px rgba(24,214,196,.55)}
+.lvl b{display:block;font-size:15px;line-height:1.1}
+.lvl small{display:block;font-size:9px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lvl .sw{position:absolute;right:-10px;top:-10px;width:30px;height:30px;border-radius:50%;filter:blur(5px);opacity:.8}
+#selInfo{margin:10px 0 4px;font-size:11px;color:#8fa2c0;letter-spacing:.03em;min-height:14px}
 .cta{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
 .btn{border:0;border-radius:12px;padding:13px 22px;font-size:14px;font-weight:700;letter-spacing:.08em;
   text-transform:uppercase;cursor:pointer;color:#fff;background:linear-gradient(160deg,var(--blue),#1b45b8);
@@ -137,8 +150,9 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
       <div class="brand-txt"><b>UNITY</b><span>RACE</span></div>
     </div>
     <h1>Avenida Unity</h1>
-    <p class="sub">Protótipo jogável de condução urbana 3D no browser. Escolhe um nível e conduz: acelera, trava e desvia-te do trânsito. Piso molhado, reflexos, neon e luz volumétrica em cada cenário.</p>
+    <p class="sub">500 níveis gerados de raiz: cidade, hora do dia, clima, piso e dificuldade mudam de nível para nível. Acelera, trava e desvia-te do trânsito. Piso molhado com reflexos, neon, luz volumétrica e correção de cor cinematográfica.</p>
     <div class="levels" id="levels"></div>
+    <div id="selInfo"></div>
     <div class="cta">
       <button class="btn" id="playBtn">Conduzir</button>
       <button class="btn ghost" id="nextBtn">Nível 1</button>
@@ -166,7 +180,7 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
 }}
 </script>
 <script type="module">
-// ===== 01 · base helpers + levels =========================================
+// ===== 01 · base helpers + 500 generated levels ============================
 import * as THREE from 'three';
 import { Reflector } from 'three/addons/objects/Reflector.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
@@ -190,70 +204,109 @@ function mulberry32(a) {
   };
 }
 
-const ROAD_HALF = 14;      // half width of the avenue (m)
-const TILE = 40;           // length of one city tile (m)
-const TILES = 14;          // tiles alive at once
+const ROAD_HALF = 14;
+const TILE = 40;
+const TILES = 14;
 const WORLD_LEN = TILE * TILES;
+const LEVEL_COUNT = 500;
 
-// Each level: look, light, weather, traffic, target distance (m).
-const LEVELS = [
-  {
-    name: 'Avenida Unity', sub: 'Dia · piso molhado', swatch: '#7fb2ff',
-    sky: { top: 0x5f97d8, bottom: 0xd8e8f6, sun: 0xfff2d2, sunPow: 220, sunStr: 1.1, stars: 0, exp: 1.05 },
-    fog: 0xc6d8e8, fogD: 0.0017, hemi: [0xd8e8ff, 0x4b5666, 1.15], sunDir: [0.45, 0.72, 0.35], sunColor: 0xfff0d4, sunInt: 2.4,
-    wet: 0.72, rain: 0, traffic: 0.9, buildingTint: 0x9aa6b6, windowGlow: 0.25, lampGlow: 0.55,
-    cone: 0.05, pool: 0.12, bloom: 0.3, exposure: 1.22, sat: 1.06, contrast: 1.04, tint: [1.0, 1.0, 1.0], maxSpeed: 58, target: 1500, grip: 1.0
-  },
-  {
-    name: 'Hora de Ponta', sub: 'Fim de tarde · dourado', swatch: '#ffb35c',
-    sky: { top: 0x2f4f8f, bottom: 0xffb072, sun: 0xffcf7a, sunPow: 120, sunStr: 1.6, stars: 0, exp: 1.25 },
-    fog: 0xd9a482, fogD: 0.0020, hemi: [0xffd7b0, 0x4a3b32, 1.0], sunDir: [-0.55, 0.22, 0.62], sunColor: 0xffb367, sunInt: 2.6,
-    wet: 0.8, rain: 0, traffic: 1.0, buildingTint: 0xa08b86, windowGlow: 0.45, lampGlow: 0.8,
-    cone: 0.07, pool: 0.18, bloom: 0.42, exposure: 1.2, sat: 1.1, contrast: 1.05, tint: [1.03, 0.99, 0.95], maxSpeed: 60, target: 1800, grip: 1.0
-  },
-  {
-    name: 'Noite Neon', sub: 'Noite · neon e reflexos', swatch: '#28e0ff',
-    sky: { top: 0x05070f, bottom: 0x101a33, sun: 0x6f9bff, sunPow: 300, sunStr: 0.5, stars: 1, exp: 1.6 },
-    fog: 0x0a1020, fogD: 0.0040, hemi: [0x2a3d6b, 0x05070c, 0.55], sunDir: [0.2, 0.9, 0.1], sunColor: 0x9dc0ff, sunInt: 0.55,
-    wet: 0.95, rain: 0, traffic: 1.0, buildingTint: 0x3b4a63, windowGlow: 1.5, lampGlow: 1.6,
-    cone: 0.16, pool: 0.4, bloom: 0.7, exposure: 1.1, sat: 1.18, contrast: 1.1, tint: [0.95, 1.0, 1.06], maxSpeed: 64, target: 2000, grip: 1.0
-  },
-  {
-    name: 'Chuva Forte', sub: 'Noite · chuva e aderência baixa', swatch: '#6d8bff',
-    sky: { top: 0x060a14, bottom: 0x0f1726, sun: 0x5577aa, sunPow: 300, sunStr: 0.3, stars: 0, exp: 1.5 },
-    fog: 0x0d1524, fogD: 0.0055, hemi: [0x22334f, 0x04060a, 0.5], sunDir: [0.3, 0.85, 0.2], sunColor: 0x8fb0d8, sunInt: 0.4,
-    wet: 1.0, rain: 2600, traffic: 0.8, buildingTint: 0x2f3b4f, windowGlow: 1.2, lampGlow: 1.5,
-    cone: 0.14, pool: 0.34, bloom: 0.62, exposure: 1.08, sat: 1.05, contrast: 1.12, tint: [0.94, 0.98, 1.08], maxSpeed: 56, target: 1600, grip: 0.72
-  },
-  {
-    name: 'Névoa Matinal', sub: 'Amanhecer · névoa densa', swatch: '#a9c9d8',
-    sky: { top: 0x7d94ad, bottom: 0xd6dfe6, sun: 0xffe9c9, sunPow: 90, sunStr: 0.8, stars: 0, exp: 1.1 },
-    fog: 0xc2ccd6, fogD: 0.0085, hemi: [0xd9e4ee, 0x3c4550, 1.05], sunDir: [0.15, 0.35, 0.9], sunColor: 0xfff1d6, sunInt: 1.5,
-    wet: 0.6, rain: 0, traffic: 0.55, buildingTint: 0x8f9aa8, windowGlow: 0.6, lampGlow: 0.9,
-    cone: 0.12, pool: 0.24, bloom: 0.4, exposure: 1.18, sat: 0.92, contrast: 1.0, tint: [0.98, 1.0, 1.03], maxSpeed: 54, target: 1400, grip: 0.95
-  },
-  {
-    name: 'Centro Túnel', sub: 'Anoitecer · feixes volumétricos', swatch: '#ffd166',
-    sky: { top: 0x131a2e, bottom: 0x3a3b52, sun: 0xffd9a0, sunPow: 260, sunStr: 0.6, stars: 0.4, exp: 1.4 },
-    fog: 0x171d2b, fogD: 0.0050, hemi: [0x33405c, 0x0a0c12, 0.7], sunDir: [0.1, 0.75, 0.4], sunColor: 0xffd9a8, sunInt: 0.7,
-    wet: 0.9, rain: 0, traffic: 0.9, buildingTint: 0x47506a, windowGlow: 1.3, lampGlow: 1.9,
-    cone: 0.24, pool: 0.5, bloom: 0.68, exposure: 1.12, sat: 1.12, contrast: 1.08, tint: [1.04, 1.0, 0.96], maxSpeed: 62, target: 1800, grip: 1.0
-  },
-  {
-    name: 'Costa Azul', sub: 'Madrugada · azul profundo', swatch: '#4b7bff',
-    sky: { top: 0x0b1730, bottom: 0x3c5f96, sun: 0x8fb6ff, sunPow: 240, sunStr: 0.9, stars: 0.8, exp: 1.5 },
-    fog: 0x14233d, fogD: 0.0044, hemi: [0x2d4670, 0x080b12, 0.6], sunDir: [-0.4, 0.55, 0.3], sunColor: 0xa8c4ff, sunInt: 0.9,
-    wet: 0.88, rain: 0, traffic: 0.7, buildingTint: 0x3a4a66, windowGlow: 1.1, lampGlow: 1.4,
-    cone: 0.16, pool: 0.36, bloom: 0.62, exposure: 1.12, sat: 1.12, contrast: 1.06, tint: [0.95, 1.0, 1.08], maxSpeed: 66, target: 2200, grip: 1.0
-  },
-  {
-    name: 'Tempestade', sub: 'Noite · trovoada e chuva', swatch: '#9d7bff',
-    sky: { top: 0x04060c, bottom: 0x0a101c, sun: 0x8ea6d8, sunPow: 300, sunStr: 0.25, stars: 0, exp: 1.6 },
-    fog: 0x080d16, fogD: 0.0068, hemi: [0x1a2438, 0x020306, 0.45], sunDir: [0.4, 0.8, 0.15], sunColor: 0xb9c9e8, sunInt: 0.35,
-    wet: 1.0, rain: 3400, traffic: 0.6, buildingTint: 0x28324a, windowGlow: 1.0, lampGlow: 1.6,
-    cone: 0.15, pool: 0.32, bloom: 0.66, exposure: 1.15, sat: 1.0, contrast: 1.14, tint: [0.96, 0.98, 1.1], maxSpeed: 58, target: 2000, grip: 0.62, storm: true
-  }
+// ---- cities / road themes
+const THEMES = [
+  { name: 'Avenida', tint: 0x9aa6b6, hMin: 14, hMax: 46, gap: 11, road: 0x151a22, signs: 1.0, walk: 0x565d68 },
+  { name: 'Centro Histórico', tint: 0xa89b86, hMin: 8, hMax: 22, gap: 7, road: 0x1a1a1c, signs: 0.8, walk: 0x6b6459 },
+  { name: 'Zona Industrial', tint: 0x8b8f94, hMin: 6, hMax: 16, gap: 22, road: 0x121418, signs: 0.45, walk: 0x4e545c },
+  { name: 'Costa', tint: 0x9fb6c8, hMin: 12, hMax: 34, gap: 28, road: 0x161c24, signs: 0.9, walk: 0x646b73 },
+  { name: 'Downtown', tint: 0x8792a8, hMin: 30, hMax: 82, gap: 6, road: 0x14171e, signs: 1.35, walk: 0x5b626e },
+  { name: 'Periferia', tint: 0xa5a49a, hMin: 6, hMax: 15, gap: 16, road: 0x15161a, signs: 0.5, walk: 0x5f6259 },
+  { name: 'Autoestrada', tint: 0x7d8794, hMin: 10, hMax: 28, gap: 46, road: 0x14171c, signs: 0.7, walk: 0x555b64 },
+  { name: 'Vila', tint: 0xb0a894, hMin: 7, hMax: 18, gap: 14, road: 0x181a1e, signs: 0.6, walk: 0x6d6656 },
+  { name: 'Porto', tint: 0x8f9aa6, hMin: 9, hMax: 24, gap: 12, road: 0x15191f, signs: 0.9, walk: 0x5a616a },
+  { name: 'Deserto', tint: 0xc2ac8c, hMin: 5, hMax: 12, gap: 36, road: 0x1b1a18, signs: 0.45, walk: 0x8a7f68 }
 ];
+
+// ---- times of day
+const TIMES = [
+  { name: 'Madrugada', top: 0x081124, bottom: 0x1d2b46, sun: 0x8fb6ff, sunPow: 260, sunStr: 0.7, dir: [-0.35, 0.4, 0.4], sunColor: 0xa8c4ff, sunInt: 0.55, hemi: [0x24365c, 0x06080e, 0.5], exp: 1.45, stars: 0.9, win: 1.15, lamp: 1.45, bloom: 0.62, sat: 1.1, swatch: '#4b7bff' },
+  { name: 'Amanhecer', top: 0x5b6f96, bottom: 0xe0c3ae, sun: 0xffd9b0, sunPow: 140, sunStr: 1.2, dir: [0.5, 0.18, 0.6], sunColor: 0xffcf9e, sunInt: 1.6, hemi: [0xd8c6bb, 0x3c3a3a, 0.95], exp: 1.2, stars: 0.15, win: 0.7, lamp: 1.0, bloom: 0.45, sat: 1.05, swatch: '#e0a98a' },
+  { name: 'Manhã', top: 0x5f97d8, bottom: 0xd8e8f6, sun: 0xfff2d2, sunPow: 220, sunStr: 1.1, dir: [0.45, 0.72, 0.35], sunColor: 0xfff0d4, sunInt: 2.4, hemi: [0xd8e8ff, 0x4b5666, 1.15], exp: 1.22, stars: 0, win: 0.28, lamp: 0.55, bloom: 0.3, sat: 1.06, swatch: '#7fb2ff' },
+  { name: 'Meio-dia', top: 0x4a86cf, bottom: 0xd6e6f4, sun: 0xffffff, sunPow: 300, sunStr: 1.0, dir: [0.15, 0.95, 0.2], sunColor: 0xffffff, sunInt: 2.9, hemi: [0xe2efff, 0x59636f, 1.25], exp: 1.15, stars: 0, win: 0.2, lamp: 0.4, bloom: 0.26, sat: 1.02, swatch: '#a9cdf0' },
+  { name: 'Tarde', top: 0x4f86c4, bottom: 0xf0dcc0, sun: 0xffe0a8, sunPow: 200, sunStr: 1.2, dir: [-0.35, 0.6, 0.55], sunColor: 0xffe0b0, sunInt: 2.5, hemi: [0xf0e2cc, 0x4f4a44, 1.1], exp: 1.18, stars: 0, win: 0.35, lamp: 0.6, bloom: 0.34, sat: 1.08, swatch: '#ffcf8f' },
+  { name: 'Fim de tarde', top: 0x2f4f8f, bottom: 0xffb072, sun: 0xffcf7a, sunPow: 120, sunStr: 1.6, dir: [-0.55, 0.22, 0.62], sunColor: 0xffb367, sunInt: 2.6, hemi: [0xffd7b0, 0x4a3b32, 1.0], exp: 1.2, stars: 0, win: 0.45, lamp: 0.8, bloom: 0.42, sat: 1.1, swatch: '#ffb35c' },
+  { name: 'Anoitecer', top: 0x131a2e, bottom: 0x3a3b52, sun: 0xffd9a0, sunPow: 260, sunStr: 0.6, dir: [0.1, 0.3, 0.7], sunColor: 0xffd9a8, sunInt: 0.7, hemi: [0x33405c, 0x0a0c12, 0.7], exp: 1.35, stars: 0.35, win: 1.1, lamp: 1.6, bloom: 0.65, sat: 1.1, swatch: '#ffd166' },
+  { name: 'Noite', top: 0x05070f, bottom: 0x101a33, sun: 0x6f9bff, sunPow: 300, sunStr: 0.5, dir: [0.2, 0.9, 0.1], sunColor: 0x9dc0ff, sunInt: 0.55, hemi: [0x2a3d6b, 0x05070c, 0.55], exp: 1.1, stars: 1, win: 1.5, lamp: 1.6, bloom: 0.7, sat: 1.16, swatch: '#28e0ff' },
+  { name: 'Noite profunda', top: 0x03050c, bottom: 0x0a1220, sun: 0x5f86d8, sunPow: 300, sunStr: 0.35, dir: [-0.2, 0.85, 0.25], sunColor: 0x8fb0e8, sunInt: 0.35, hemi: [0x1d2a44, 0x020306, 0.42], exp: 1.25, stars: 1.1, win: 1.3, lamp: 1.8, bloom: 0.72, sat: 1.1, swatch: '#6d8bff' }
+];
+
+// ---- weather / surface
+const WEATHERS = [
+  { name: 'Seco', wet: 0.22, rain: 0, fogMul: 0.7, fogTint: 0.85, grip: 1.05, coneMul: 0.5, poolMul: 0.5, satMul: 1.02, contrast: 1.03 },
+  { name: 'Piso molhado', wet: 0.5, rain: 0, fogMul: 0.9, fogTint: 1.0, grip: 1.0, coneMul: 0.7, poolMul: 0.8, satMul: 1.0, contrast: 1.04 },
+  { name: 'Piso brilhante', wet: 0.78, rain: 0, fogMul: 1.0, fogTint: 1.0, grip: 0.98, coneMul: 0.85, poolMul: 1.0, satMul: 1.02, contrast: 1.05 },
+  { name: 'Chuva', wet: 0.9, rain: 1700, fogMul: 1.35, fogTint: 0.95, grip: 0.85, coneMul: 1.1, poolMul: 1.1, satMul: 0.98, contrast: 1.07 },
+  { name: 'Chuva forte', wet: 1.0, rain: 2800, fogMul: 1.7, fogTint: 0.9, grip: 0.72, coneMul: 1.25, poolMul: 1.2, satMul: 0.95, contrast: 1.1 },
+  { name: 'Névoa', wet: 0.4, rain: 0, fogMul: 3.2, fogTint: 1.05, grip: 0.95, coneMul: 1.5, poolMul: 1.2, satMul: 0.9, contrast: 1.0 },
+  { name: 'Tempestade', wet: 1.0, rain: 3400, fogMul: 1.9, fogTint: 0.8, grip: 0.6, coneMul: 1.3, poolMul: 1.15, satMul: 0.96, contrast: 1.14, storm: true }
+];
+
+function mixColor(a, b, t) {
+  const ca = new THREE.Color(a), cb = new THREE.Color(b);
+  return ca.lerp(cb, t).getHex();
+}
+
+// 500 levels: theme, hour, weather and difficulty all change from one to the next.
+function makeLevel(i) {
+  const theme = THEMES[i % THEMES.length];
+  const time = TIMES[(i * 3 + Math.floor(i / 10)) % TIMES.length];
+  const weather = WEATHERS[(i * 5 + Math.floor(i / 7)) % WEATHERS.length];
+  const t = i / (LEVEL_COUNT - 1);                       // 0 → 1 difficulty ramp
+  const night = time.win > 0.9;
+
+  const fogBase = 0.0017 + 0.0026 * (1 - clamp(time.win, 0, 1)) + 0.0009 * t;
+  const fogD = fogBase * weather.fogMul;
+  const fogCol = mixColor(time.bottom, 0x0a0f18, clamp((time.win - 0.4) * 0.6, 0, 0.7));
+  const stormy = weather.rain > 1000;
+  let fogTint = mixColor(fogCol, theme.tint, 0.25 * weather.fogTint);
+  if (stormy) fogTint = mixColor(fogTint, 0x141c28, 0.62);
+
+  return {
+    index: i,
+    theme: theme.name,
+    name: `${theme.name} · ${time.name}`,
+    sub: `${weather.name} · ${theme.hMin > 20 ? 'arranha-céus' : 'edifícios baixos'} · dificuldade ${1 + Math.floor(t * 5)}/5`,
+    swatch: time.swatch,
+    sky: {
+      top: time.top, bottom: time.bottom, sun: time.sun, sunPow: time.sunPow, sunStr: time.sunStr,
+      stars: time.stars, exp: 1.05 + 0.2 * (1 - clamp(time.stars, 0, 1))
+    },
+    fog: fogTint, fogD,
+    hemi: time.hemi,
+    sunDir: time.dir, sunColor: time.sunColor, sunInt: time.sunInt,
+    wet: weather.wet,
+    rain: weather.rain,
+    traffic: 0.5 + 0.6 * t + (weather.rain > 1000 ? -0.2 : 0),
+    buildingTint: theme.tint,
+    hMin: theme.hMin, hMax: theme.hMax, gap: theme.gap,
+    walkTint: theme.walk,
+    roadTint: theme.road,
+    signGlow: theme.signs,
+    windowGlow: time.win,
+    lampGlow: time.lamp,
+    cone: (night ? 0.16 : 0.05) * weather.coneMul,
+    pool: (night ? 0.36 : 0.12) * weather.poolMul,
+    bloom: time.bloom * (night ? 1 : 0.75),
+    exposure: time.exp * (stormy ? 0.9 : 1) * (time.win < 0.5 ? 0.9 : 1),
+    sat: time.sat * weather.satMul,
+    contrast: weather.contrast,
+    tint: night ? [0.96, 1.0, 1.06] : [1.0, 1.0, 1.0],
+    maxSpeed: 52 + Math.round(16 * t) + (theme.name === 'Autoestrada' ? 8 : 0),
+    target: Math.round(1200 + 3600 * Math.pow(t, 0.85)),
+    grip: weather.grip,
+    storm: !!weather.storm
+  };
+}
+
+const LEVELS = [];
+for (let i = 0; i < LEVEL_COUNT; i++) LEVELS.push(makeLevel(i));
 
 
 // ===== 02 · procedural textures ===========================================
@@ -636,8 +689,10 @@ function createCity(scene, glowTex, noiseTex, rainTex) {
       const side = s === 0 ? -1 : 1;
       for (let j = 0; j < 2; j++) {
         const idx = ti * counts.building + s * 2 + j;
-        const w = 10 + r() * 12, d = 9 + r() * 15, h = 12 + r() * 30;
-        const gap = r() < 0.18 ? 26 : 11;
+        const hMin = level.hMin || 12, hMax = level.hMax || 42, gapBase = level.gap || 11;
+        const w = 10 + r() * 12, d = 9 + r() * 15;
+        const h = hMin + r() * (hMax - hMin);
+        const gap = r() < 0.18 ? gapBase * 2.1 : gapBase;
         const x = side * (ROAD_HALF + gap + w * 0.5 + r() * 12);
         const z = z0 + j * TILE * 0.5 + r() * 8;
         place(M.building, idx, x, h / 2 - 0.5, z, w, h, d, 0);
@@ -748,7 +803,10 @@ function createCity(scene, glowTex, noiseTex, rainTex) {
         oncoming,
         hue: Math.random()
       });
-      tmpColor.setHSL(cars[i].hue, 0.22 + Math.random() * 0.3, 0.14 + Math.random() * 0.24);
+      const dirt = Math.random();
+      tmpColor.setHSL(cars[i].hue, 0.2 + Math.random() * 0.34, 0.13 + Math.random() * 0.26);
+      // some cars are dusty / worn; rain washes them, dry levels keep the grime
+      tmpColor.lerp(new THREE.Color(0x6b6252), dirt * (0.5 - 0.32 * (level.wet || 0)));
       tint(traffic, i, tmpColor);
       const lc = oncoming ? new THREE.Color(0xfff4d8) : new THREE.Color(0xff3a2a);
       lights.instanceColor.setXYZ(i * 2, lc.r, lc.g, lc.b);
@@ -832,14 +890,19 @@ function createCity(scene, glowTex, noiseTex, rainTex) {
     coneMat.uniforms.uOpacity.value = lv.cone;
     coneMat.uniforms.uColor.value.setHex(lv.tint[0] > 1.02 ? 0xffd8a0 : 0xffe4bc);
     poolMat.opacity = lv.pool;
-    signMat.emissiveIntensity = 0.35 + lv.windowGlow * 0.9;
+    signMat.emissiveIntensity = (0.35 + lv.windowGlow * 0.9) * (lv.signGlow || 1);
+    if (lv.walkTint) walkMat.color.setHex(lv.walkTint);
+    // weather on the metal: rain makes every car glossy, dry levels leave them matte
+    trafficPaintMat.roughness = 0.68 - lv.wet * 0.34;
+    trafficPaintMat.metalness = 0.24 + lv.wet * 0.3;
+    if (lv.roadTint) railMat.color.setHex(lv.roadTint).multiplyScalar(1.5);
     glowPlaneMat.opacity = 0.28 + lv.lampGlow * 0.32;
     M.cone.visible = lv.cone > 0.001;
     M.pool.visible = lv.pool > 0.001;
   }
 
   return {
-    M, tiles, traffic, rain, rainMat,
+    M, tiles, traffic, rain, rainMat, cars,
     buildWorld, layoutTile, recycle, applyLevel, resetTraffic, updateTraffic,
     setRain, updateRain,
     get level() { return level; }
@@ -851,8 +914,9 @@ function createCity(scene, glowTex, noiseTex, rainTex) {
 function createCar(glowTex) {
   const g = new THREE.Group();
 
-  const paint = new THREE.MeshStandardMaterial({
-    color: 0x1fd8c4, metalness: 0.88, roughness: 0.2, envMapIntensity: 1.45
+  const paint = new THREE.MeshPhysicalMaterial({
+    color: 0x0fb3a4, metalness: 0.68, roughness: 0.26, clearcoat: 1.0, clearcoatRoughness: 0.14,
+    envMapIntensity: 1.15
   });
   const paintDark = new THREE.MeshStandardMaterial({
     color: 0x0c1a1d, metalness: 0.8, roughness: 0.35
@@ -862,7 +926,7 @@ function createCar(glowTex) {
     transparent: true, opacity: 0.78, envMapIntensity: 1.6
   });
   const tyre = new THREE.MeshStandardMaterial({ color: 0x0b0c0f, roughness: 0.95, metalness: 0.05 });
-  const rim = new THREE.MeshStandardMaterial({ color: 0x8b95a0, metalness: 0.65, roughness: 0.6 });
+  const rim = new THREE.MeshStandardMaterial({ color: 0x6d757e, metalness: 0.5, roughness: 0.72 });
   const headMat = new THREE.MeshStandardMaterial({
     color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 4.0, roughness: 0.2
   });
@@ -870,58 +934,86 @@ function createCar(glowTex) {
     color: 0x2a0306, emissive: 0xff1e1e, emissiveIntensity: 3.0, roughness: 0.3
   });
 
-  // ---- body (low, wide sports car)
-  const body = new THREE.Mesh(new RoundedBoxGeometry(2.12, 0.46, 4.74, 3, 0.18), paint);
-  body.position.y = 0.55; g.add(body);
-  for (const sx of [-1.0, 1.0]) {
-    const haunch = new THREE.Mesh(new RoundedBoxGeometry(0.18, 0.34, 2.5, 2, 0.07), paint);
-    haunch.position.set(sx, 0.72, -0.55); g.add(haunch);
+  // ---- body: real side profile, extruded across the width
+  function profile(pts, width, bevel) {
+    const shape = new THREE.Shape();
+    shape.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) shape.lineTo(pts[i][0], pts[i][1]);
+    shape.closePath();
+    const g = new THREE.ExtrudeGeometry(shape, {
+      depth: width, bevelEnabled: true, bevelThickness: bevel, bevelSize: bevel,
+      bevelSegments: 2, curveSegments: 6
+    });
+    g.translate(0, 0, -width / 2);
+    g.rotateY(-Math.PI / 2);
+    g.computeVertexNormals();
+    return g;
   }
 
-  const nose = new THREE.Mesh(new RoundedBoxGeometry(2.02, 0.2, 1.55, 2, 0.09), paint);
-  nose.position.set(0, 0.78, 1.52); nose.rotation.x = -0.09; g.add(nose);
+  const bodyPts = [
+    [-2.34, 0.34], [1.92, 0.30], [2.34, 0.42], [2.34, 0.70], [2.06, 0.86],
+    [1.52, 0.92], [0.86, 1.06], [0.44, 1.38], [-0.16, 1.42], [-1.02, 1.30],
+    [-1.38, 1.04], [-2.06, 1.00], [-2.34, 0.84]
+  ];
+  const body = new THREE.Mesh(profile(bodyPts, 1.94, 0.05), paint);
+  g.add(body);
 
-  const tail = new THREE.Mesh(new RoundedBoxGeometry(2.02, 0.2, 1.3, 2, 0.09), paint);
-  tail.position.set(0, 0.84, -1.62); tail.rotation.x = 0.07; g.add(tail);
+  // glasshouse
+  const glassPts = [
+    [-1.02, 1.10], [-0.94, 1.30], [-0.14, 1.365], [0.42, 1.34], [0.82, 1.06]
+  ];
+  const glassMesh = new THREE.Mesh(profile(glassPts, 1.62, 0.03), glass);
+  glassMesh.position.y = 0.006;
+  g.add(glassMesh);
 
-  const skirt = new THREE.Mesh(new THREE.BoxGeometry(2.1, 0.2, 4.3), paintDark);
-  skirt.position.y = 0.33; g.add(skirt);
+  // sills + skirts
+  const skirt = new THREE.Mesh(new THREE.BoxGeometry(1.99, 0.14, 2.9), paintDark);
+  skirt.position.set(0, 0.35, -0.1); g.add(skirt);
+  const splitter = new THREE.Mesh(new RoundedBoxGeometry(1.98, 0.08, 0.5, 2, 0.03), paintDark);
+  splitter.position.set(0, 0.28, 2.14); g.add(splitter);
+  const diffuser = new THREE.Mesh(new RoundedBoxGeometry(1.9, 0.12, 0.44, 2, 0.04), paintDark);
+  diffuser.position.set(0, 0.31, -2.2); g.add(diffuser);
+  const grille = new THREE.Mesh(new RoundedBoxGeometry(1.32, 0.2, 0.1, 2, 0.04), paintDark);
+  grille.position.set(0, 0.56, 2.33); g.add(grille);
 
-  const splitter = new THREE.Mesh(new RoundedBoxGeometry(2.08, 0.09, 0.6, 2, 0.04), paintDark);
-  splitter.position.set(0, 0.3, 2.22); g.add(splitter);
+  // mirrors
+  for (const sx of [-1.0, 1.0]) {
+    const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.05, 0.05), paintDark);
+    stalk.position.set(sx * 0.92, 1.06, 0.66); g.add(stalk);
+    const cap = new THREE.Mesh(new RoundedBoxGeometry(0.1, 0.12, 0.2, 2, 0.04), paint);
+    cap.position.set(sx * 1.06, 1.08, 0.6); g.add(cap);
+  }
 
-  const diffuser = new THREE.Mesh(new RoundedBoxGeometry(1.94, 0.14, 0.5, 2, 0.05), paintDark);
-  diffuser.position.set(0, 0.32, -2.24); g.add(diffuser);
-
-  // ---- cabin: low glasshouse with a raked screen
-  const cabin = new THREE.Mesh(new RoundedBoxGeometry(1.64, 0.4, 1.78, 3, 0.15), glass);
-  cabin.position.set(0, 0.9, -0.28); g.add(cabin);
-  const roof = new THREE.Mesh(new RoundedBoxGeometry(1.3, 0.08, 1.15, 2, 0.04), paint);
-  roof.position.set(0, 1.07, -0.4); g.add(roof);
-  const screen = new THREE.Mesh(new RoundedBoxGeometry(1.5, 0.08, 1.05, 2, 0.04), glass);
-  screen.position.set(0, 0.95, 0.72); screen.rotation.x = -0.52; g.add(screen);
-  const rearGlass = new THREE.Mesh(new RoundedBoxGeometry(1.46, 0.08, 0.95, 2, 0.04), glass);
-  rearGlass.position.set(0, 0.95, -1.28); rearGlass.rotation.x = 0.5; g.add(rearGlass);
-
-  // ---- spoiler
-  const wing = new THREE.Mesh(new RoundedBoxGeometry(1.94, 0.07, 0.42, 2, 0.03), paintDark);
-  wing.position.set(0, 1.03, -2.08); wing.rotation.x = -0.08; g.add(wing);
-  for (const sx of [-0.74, 0.74]) {
-    const sup = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.22, 0.14), paintDark);
-    sup.position.set(sx, 0.92, -2.06); g.add(sup);
+  // ---- spoiler lip
+  const wing = new THREE.Mesh(new RoundedBoxGeometry(1.62, 0.06, 0.34, 2, 0.025), paintDark);
+  wing.position.set(0, 1.06, -2.02); wing.rotation.x = -0.08; g.add(wing);
+  for (const sx of [-0.62, 0.62]) {
+    const sup = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 0.12), paintDark);
+    sup.position.set(sx, 0.97, -2.0); g.add(sup);
   }
 
   // ---- lights
-  for (const sx of [-0.66, 0.66]) {
-    const h = new THREE.Mesh(new RoundedBoxGeometry(0.54, 0.11, 0.1, 2, 0.035), headMat);
-    h.position.set(sx, 0.78, 2.34); g.add(h);
-    const t = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.09, 0.07), tailMat);
-    t.position.set(sx, 0.84, -2.4); g.add(t);
-    const ex = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 0.16, 10), paintDark);
-    ex.rotation.x = Math.PI / 2; ex.position.set(sx * 0.55, 0.36, -2.42); g.add(ex);
+  for (const sx of [-0.62, 0.62]) {
+    const h = new THREE.Mesh(new RoundedBoxGeometry(0.5, 0.1, 0.12, 2, 0.035), headMat);
+    h.position.set(sx, 0.78, 2.3); h.rotation.y = sx > 0 ? -0.16 : 0.16; g.add(h);
+    const t = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.08, 0.07), tailMat);
+    t.position.set(sx, 0.87, -2.34); g.add(t);
+    const ex = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, 0.16, 10), paintDark);
+    ex.rotation.x = Math.PI / 2; ex.position.set(sx * 0.5, 0.34, -2.38); g.add(ex);
   }
-  const bar = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.05, 0.05), tailMat);
-  bar.position.set(0, 0.78, -2.42); g.add(bar);
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(1.0, 0.045, 0.05), tailMat);
+  bar.position.set(0, 0.87, -2.35); g.add(bar);
+
+  // ---- wheel arches (dark wells so the wheels sit inside the body)
+  for (const sx of [-1.0, 1.0]) {
+    for (const sz of [1.56, -1.58]) {
+      const well = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 0.1, 14, 1, true), paintDark);
+      well.rotation.z = Math.PI / 2;
+      well.position.set(sx, 0.44, sz);
+      well.material.side = THREE.DoubleSide;
+      g.add(well);
+    }
+  }
 
   // ---- wheels
   const wheels = [];
@@ -960,7 +1052,7 @@ function createCar(glowTex) {
   function setLevel(lv) {
     const night = lv.windowGlow > 0.7 ? 1 : 0;
     under.material.opacity = night ? 0.6 : 0.28;
-    fillLight.intensity = night ? 2.6 : 0.9;
+    fillLight.intensity = night ? 1.5 : 0.5;
     spot.intensity = night ? 90 : 10;
     headMat.emissiveIntensity = night ? 2.6 : 1.4;
     tailMat.emissiveIntensity = night ? 1.7 : 1.1;
@@ -1115,7 +1207,8 @@ road.onBeforeRender = function (r, s, c) {
 const input = { steer: 0, gas: false, brake: false, hand: false };
 const state = {
   level: 0, distance: 0, speed: 0, x: 0, z: 0, flash: 0,
-  best: {}, running: false, shake: 0
+  best: {}, running: false, shake: 0,
+  heading: 0, slipX: 0, slipZ: 0, hitFlash: 0, hits: 0
 };
 try { state.best = JSON.parse(localStorage.getItem('unityrace.best') || '{}'); } catch (e) { state.best = {}; }
 
@@ -1152,7 +1245,7 @@ function applyLevel(i, keepPosition) {
   ru.uWet.value = lv.wet;
   ru.uFogColor.value.setHex(lv.fog);
   ru.uFogD.value = lv.fogD;
-  ru.uBase.value.setHex(lv.wet > 0.9 ? 0x07080c : 0x0b0e14);
+  ru.uBase.value.setHex(lv.roadTint || 0x151a22).multiplyScalar(0.62 + 0.38 * (1 - lv.wet));
 
   city.applyLevel(lv, state.level + 1);
   city.buildWorld(state.z + 40);
@@ -1171,7 +1264,7 @@ function applyLevel(i, keepPosition) {
   envRT = pmrem.fromScene(envScene, 0);
   scene.environment = envRT.texture;
 
-  $('lvlName').innerHTML = `Nível ${state.level + 1} · ${lv.name}<small>${lv.sub}</small>`;
+  $('lvlName').innerHTML = `Nível ${state.level + 1}/${LEVEL_COUNT} · ${lv.name}<small>${lv.sub}</small>`;
   $('distBox').innerHTML = `Distância<b><span id="dist">0</span> m</b>`;
   $('prog').style.width = '0%';
 }
@@ -1206,6 +1299,9 @@ function startRun(i) {
   state.speed = 0;
   state.x = 0;
   state.z = 0;
+  state.heading = 0;
+  state.slipX = 0; state.slipZ = 0;
+  state.hits = 0; state.hitFlash = 0;
   state.running = true;
   $('menu').classList.add('hide');
   $('hud').classList.add('on');
@@ -1223,28 +1319,47 @@ function openMenu() {
 
 // ---- menu cards
 let selected = 0;
+try { selected = Math.min(parseInt(localStorage.getItem('unityrace.progress') || '0', 10) || 0, LEVEL_COUNT - 1); } catch (e) { selected = 0; }
+let chapter = Math.floor(selected / 50);
+
 function buildLevelCards() {
   const wrap = $('levels');
   wrap.innerHTML = '';
-  LEVELS.forEach((lv, i) => {
+  const chips = document.createElement('div');
+  chips.className = 'chips';
+  const nCh = Math.ceil(LEVEL_COUNT / 50);
+  for (let c = 0; c < nCh; c++) {
     const b = document.createElement('button');
-    b.className = 'card';
-    const best = state.best[i] ? `Melhor: ${Math.floor(state.best[i])} m` : 'Ainda não conduzido';
-    b.innerHTML = `<span class="swatch" style="background:${lv.swatch}"></span>
-      <span class="n">NÍVEL ${i + 1}</span>
-      <span class="t">${lv.name}</span>
-      <span class="s">${lv.sub}</span>
-      <span class="best">${best}</span>`;
-    b.addEventListener('click', () => { selected = i; startRun(i); });
-    wrap.appendChild(b);
-  });
-  $('nextBtn').textContent = `Nível ${selected + 1} · ${LEVELS[selected].name}`;
+    b.className = 'chip' + (c === chapter ? ' on' : '');
+    b.textContent = `${c * 50 + 1}–${Math.min((c + 1) * 50, LEVEL_COUNT)}`;
+    b.onclick = () => { chapter = c; buildLevelCards(); };
+    chips.appendChild(b);
+  }
+  wrap.appendChild(chips);
+
+  const grid = document.createElement('div');
+  grid.className = 'lvlgrid';
+  for (let i = chapter * 50; i < Math.min((chapter + 1) * 50, LEVEL_COUNT); i++) {
+    const lv = LEVELS[i];
+    const b = document.createElement('button');
+    b.className = 'lvl' + (i === selected ? ' sel' : '');
+    b.innerHTML = `<span class="sw" style="background:${lv.swatch}"></span><b>${i + 1}</b><small>${lv.theme}</small>`;
+    b.title = `${lv.name} — ${lv.sub}`;
+    b.onclick = () => { selected = i; startRun(i); };
+    grid.appendChild(b);
+  }
+  wrap.appendChild(grid);
+
+  const lv = LEVELS[selected];
+  $('nextBtn').textContent = `Nível ${selected + 1} · ${lv.name}`;
+  $('selInfo').textContent = `${lv.name} — ${lv.sub} · objetivo ${lv.target} m`;
 }
 
 $('playBtn').addEventListener('click', () => startRun(selected));
 $('nextBtn').addEventListener('click', () => {
-  selected = (selected + 1) % LEVELS.length;
-  $('nextBtn').textContent = `Nível ${selected + 1} · ${LEVELS[selected].name}`;
+  selected = (selected + 1) % LEVEL_COUNT;
+  chapter = Math.floor(selected / 50);
+  buildLevelCards();
 });
 $('menuBtn').addEventListener('click', openMenu);
 
@@ -1318,51 +1433,95 @@ function frame() {
     readTouch();
     if (AUTO) { input.gas = true; input.steer = Math.sin(elapsed * 0.55) * 0.55; }
 
-    // --- longitudinal
+    // --- longitudinal: throttle, brake, engine braking, weight
     const maxS = lv.maxSpeed;
-    if (input.gas) state.speed += (17 + 8 * (1 - state.speed / maxS)) * dt;
-    if (input.brake) state.speed -= 34 * dt;
-    if (input.hand) state.speed -= 42 * dt;
-    state.speed -= (1.1 + state.speed * 0.016) * dt;
+    const accel = 15.5 + 9 * (1 - state.speed / maxS);
+    if (input.gas) state.speed += accel * dt;
+    if (input.brake) state.speed -= 30 * dt;
+    if (input.hand) state.speed -= 16 * dt;
+    state.speed -= (1.4 + state.speed * 0.022) * dt;
     state.speed = clamp(state.speed, 0, maxS);
 
-    // --- lateral (grip-limited at speed)
-    const steerRate = 17 * lv.grip * (0.35 + 0.65 * clamp(1 - state.speed / (maxS * 1.25), 0, 1));
-    if (state.speed > 0.6) {
-      state.x += input.steer * steerRate * dt;
-      state.x = clamp(state.x, -(ROAD_HALF - 1.6), ROAD_HALF - 1.6);
+    // --- steering: yaw rate builds with speed, then the car starts to slide
+    const gripLat = (input.hand ? 1.6 : 7.2) * lv.grip;
+    const yawRate = input.steer * 2.05 * clamp(state.speed / 11, 0, 1)
+      * (1 - 0.32 * state.speed / maxS) * (input.hand ? 1.35 : 1) * lv.grip;
+    state.heading += yawRate * dt;
+
+    // centrifugal slide: the faster and tighter the turn, the more the tail steps out
+    const rx = Math.cos(state.heading), rz = Math.sin(state.heading);
+    const slide = yawRate * state.speed * dt * (1.5 - lv.grip * 0.55);
+    state.slipX += rx * slide;
+    state.slipZ += rz * slide;
+    const k = Math.exp(-gripLat * dt);
+    state.slipX *= k; state.slipZ *= k;
+
+    // --- integrate along the heading + slip
+    const fx = Math.sin(state.heading), fz = -Math.cos(state.heading);
+    const vx = fx * state.speed + state.slipX;
+    const vz = fz * state.speed + state.slipZ;
+    state.x += vx * dt;
+    state.z += vz * dt;
+    state.distance += Math.max(0, state.speed) * dt;
+
+    // --- kerb / buildings / poles / parked cars: the road edge is a wall
+    const wall = ROAD_HALF - 2.2;
+    if (Math.abs(state.x) > wall) {
+      state.x = Math.sign(state.x) * wall;
+      if (Math.abs(vx) > 3) { state.shake = Math.min(0.5, Math.abs(vx) * 0.03); state.hitFlash = 1; }
+      state.slipX = -state.slipX * 0.4;
+      state.speed *= 0.72;
     }
 
-    // --- advance
-    state.z -= state.speed * dt;
-    state.distance += state.speed * dt;
+    // --- traffic collisions
+    if (state.speed > 1) {
+      for (let ci = 0; ci < city.cars.length; ci++) {
+        const c = city.cars[ci];
+        const dz = c.z - state.z, dx = c.x - state.x;
+        if (Math.abs(dz) < 3.4 && Math.abs(dx) < 1.85) {
+          const rel = Math.abs(state.speed) * (c.oncoming ? 1.6 : 0.7);
+          state.speed *= 0.24;
+          state.slipX += Math.sign(dx || 1) * Math.min(9, rel * 0.25);
+          state.shake = Math.min(0.9, 0.25 + rel * 0.05);
+          state.hitFlash = 1;
+          state.hits++;
+          c.z += c.oncoming ? 14 : -14;
+          break;
+        }
+      }
+    }
 
     // --- level complete
     if (state.distance >= lv.target) {
       state.best[state.level] = Math.max(state.best[state.level] || 0, Math.floor(state.distance));
       saveBest();
+      try {
+        const done = Math.max(parseInt(localStorage.getItem('unityrace.progress') || '0', 10), state.level + 1);
+        localStorage.setItem('unityrace.progress', String(Math.min(done, LEVEL_COUNT - 1)));
+      } catch (e) { }
       toast('NÍVEL COMPLETO', 'A seguir: ' + LEVELS[(state.level + 1) % LEVELS.length].name);
       applyLevel(state.level + 1, false);
     }
   }
 
   // --- car transform
-  const steerAngle = input.steer * 0.05 * clamp(state.speed / 40, 0, 1);
   car.group.position.set(state.x, 0, state.z);
-  car.group.rotation.y = Math.PI + steerAngle;
+  car.group.rotation.y = Math.PI - state.heading;
   car.update(dt, state.speed);
 
   // --- camera chase
   const shakeX = (Math.random() - 0.5) * state.shake;
   const shakeY = (Math.random() - 0.5) * state.shake;
   state.shake = Math.max(0, state.shake - dt * 6);
+  const cfx = Math.sin(state.heading), cfz = -Math.cos(state.heading);
+  const back = 9.2 + state.speed * 0.03;
   camPos.set(
-    state.x * 0.72 + shakeX,
-    4.0 + state.speed * 0.008 + shakeY,
-    state.z + 9.2 + state.speed * 0.016
+    state.x - cfx * back + shakeX,
+    3.9 + state.speed * 0.008 + shakeY,
+    state.z - cfz * back
   );
-  camera.position.lerp(camPos, 1 - Math.exp(-13 * dt));
-  camLook.set(state.x * 0.8, 1.15, state.z - 15);
+  camera.position.lerp(camPos, 1 - Math.exp(-11 * dt));
+  camLook.set(state.x + cfx * 14, 1.15, state.z + cfz * 14);
   camera.lookAt(camLook);
   camera.fov = damp(camera.fov, (window.innerWidth / window.innerHeight < 1 ? 74 : 62) + state.speed * 0.11, 3, dt);
   camera.updateProjectionMatrix();
@@ -1386,7 +1545,8 @@ function frame() {
   }
   state.flash = Math.max(0, state.flash - dt * 3.2);
   hemi.intensity = lv.hemi[2] * (1 + state.flash * 5);
-  cc.uniforms.uFlash.value = state.flash;
+  state.hitFlash = Math.max(0, state.hitFlash - dt * 3);
+  cc.uniforms.uFlash.value = Math.max(state.flash, state.hitFlash * 0.55);
   renderer.toneMappingExposure = lv.exposure * (1 + state.flash * 0.4);
 
   // --- render
