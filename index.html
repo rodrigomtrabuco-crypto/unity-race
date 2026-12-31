@@ -976,12 +976,14 @@ function createCar(glowTex) {
   const grille = new THREE.Mesh(new RoundedBoxGeometry(1.32, 0.2, 0.1, 2, 0.04), paintDark);
   grille.position.set(0, 0.56, 2.33); g.add(grille);
 
-  // mirrors
+  // mirrors (detachable)
+  const parts = [];
   for (const sx of [-1.0, 1.0]) {
     const stalk = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.05, 0.05), paintDark);
     stalk.position.set(sx * 0.92, 1.06, 0.66); g.add(stalk);
     const cap = new THREE.Mesh(new RoundedBoxGeometry(0.1, 0.12, 0.2, 2, 0.04), paint);
     cap.position.set(sx * 1.06, 1.08, 0.6); g.add(cap);
+    parts.push({ name: 'mirror', mesh: cap, home: cap.position.clone() });
   }
 
   // ---- spoiler lip
@@ -1065,7 +1067,29 @@ function createCar(glowTex) {
     g.rotation.z = damp(g.rotation.z, -input.steer * clamp(speed / 60, 0, 1) * 0.06, 6, dt);
   }
 
-  return { group: g, setLevel, update };
+  // references the damage module needs: body shell (vertex deformation) and
+  // the bolt-on parts it may detach, each with its original transform.
+  const shell = body;
+  const damageApi = {
+    shell,                       // Mesh with the car's outer shell geometry
+    glass: glassMesh,
+    bodyPts,                     // side profile used to build the shell
+    parts: parts.concat([
+      { name: 'splitter', mesh: splitter, home: splitter.position.clone() },
+      { name: 'diffuser', mesh: diffuser, home: diffuser.position.clone() },
+      { name: 'wing', mesh: wing, home: wing.position.clone() }
+    ]),
+    wheels,
+    reset() {
+      for (const p of damageApi.parts) {
+        p.mesh.position.copy(p.home);
+        p.mesh.visible = true;
+      }
+      g.position.set(0, 0, 0);
+    }
+  };
+
+  return { group: g, setLevel, update, damage: damageApi };
 }
 
 
