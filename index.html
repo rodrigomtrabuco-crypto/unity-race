@@ -216,14 +216,14 @@ const LEVELS = [
     sky: { top: 0x05070f, bottom: 0x101a33, sun: 0x6f9bff, sunPow: 300, sunStr: 0.5, stars: 1, exp: 1.6 },
     fog: 0x0a1020, fogD: 0.0040, hemi: [0x2a3d6b, 0x05070c, 0.55], sunDir: [0.2, 0.9, 0.1], sunColor: 0x9dc0ff, sunInt: 0.55,
     wet: 0.95, rain: 0, traffic: 1.0, buildingTint: 0x3b4a63, windowGlow: 1.5, lampGlow: 1.6,
-    cone: 0.16, pool: 0.4, bloom: 0.95, exposure: 1.1, sat: 1.18, contrast: 1.1, tint: [0.95, 1.0, 1.06], maxSpeed: 64, target: 2000, grip: 1.0
+    cone: 0.16, pool: 0.4, bloom: 0.7, exposure: 1.1, sat: 1.18, contrast: 1.1, tint: [0.95, 1.0, 1.06], maxSpeed: 64, target: 2000, grip: 1.0
   },
   {
     name: 'Chuva Forte', sub: 'Noite · chuva e aderência baixa', swatch: '#6d8bff',
     sky: { top: 0x060a14, bottom: 0x0f1726, sun: 0x5577aa, sunPow: 300, sunStr: 0.3, stars: 0, exp: 1.5 },
     fog: 0x0d1524, fogD: 0.0055, hemi: [0x22334f, 0x04060a, 0.5], sunDir: [0.3, 0.85, 0.2], sunColor: 0x8fb0d8, sunInt: 0.4,
     wet: 1.0, rain: 2600, traffic: 0.8, buildingTint: 0x2f3b4f, windowGlow: 1.2, lampGlow: 1.5,
-    cone: 0.14, pool: 0.34, bloom: 0.8, exposure: 1.08, sat: 1.05, contrast: 1.12, tint: [0.94, 0.98, 1.08], maxSpeed: 56, target: 1600, grip: 0.72
+    cone: 0.14, pool: 0.34, bloom: 0.62, exposure: 1.08, sat: 1.05, contrast: 1.12, tint: [0.94, 0.98, 1.08], maxSpeed: 56, target: 1600, grip: 0.72
   },
   {
     name: 'Névoa Matinal', sub: 'Amanhecer · névoa densa', swatch: '#a9c9d8',
@@ -237,21 +237,21 @@ const LEVELS = [
     sky: { top: 0x131a2e, bottom: 0x3a3b52, sun: 0xffd9a0, sunPow: 260, sunStr: 0.6, stars: 0.4, exp: 1.4 },
     fog: 0x171d2b, fogD: 0.0050, hemi: [0x33405c, 0x0a0c12, 0.7], sunDir: [0.1, 0.75, 0.4], sunColor: 0xffd9a8, sunInt: 0.7,
     wet: 0.9, rain: 0, traffic: 0.9, buildingTint: 0x47506a, windowGlow: 1.3, lampGlow: 1.9,
-    cone: 0.24, pool: 0.5, bloom: 0.9, exposure: 1.12, sat: 1.12, contrast: 1.08, tint: [1.04, 1.0, 0.96], maxSpeed: 62, target: 1800, grip: 1.0
+    cone: 0.24, pool: 0.5, bloom: 0.68, exposure: 1.12, sat: 1.12, contrast: 1.08, tint: [1.04, 1.0, 0.96], maxSpeed: 62, target: 1800, grip: 1.0
   },
   {
     name: 'Costa Azul', sub: 'Madrugada · azul profundo', swatch: '#4b7bff',
     sky: { top: 0x0b1730, bottom: 0x3c5f96, sun: 0x8fb6ff, sunPow: 240, sunStr: 0.9, stars: 0.8, exp: 1.5 },
     fog: 0x14233d, fogD: 0.0044, hemi: [0x2d4670, 0x080b12, 0.6], sunDir: [-0.4, 0.55, 0.3], sunColor: 0xa8c4ff, sunInt: 0.9,
     wet: 0.88, rain: 0, traffic: 0.7, buildingTint: 0x3a4a66, windowGlow: 1.1, lampGlow: 1.4,
-    cone: 0.16, pool: 0.36, bloom: 0.8, exposure: 1.12, sat: 1.12, contrast: 1.06, tint: [0.95, 1.0, 1.08], maxSpeed: 66, target: 2200, grip: 1.0
+    cone: 0.16, pool: 0.36, bloom: 0.62, exposure: 1.12, sat: 1.12, contrast: 1.06, tint: [0.95, 1.0, 1.08], maxSpeed: 66, target: 2200, grip: 1.0
   },
   {
     name: 'Tempestade', sub: 'Noite · trovoada e chuva', swatch: '#9d7bff',
     sky: { top: 0x04060c, bottom: 0x0a101c, sun: 0x8ea6d8, sunPow: 300, sunStr: 0.25, stars: 0, exp: 1.6 },
     fog: 0x080d16, fogD: 0.0068, hemi: [0x1a2438, 0x020306, 0.45], sunDir: [0.4, 0.8, 0.15], sunColor: 0xb9c9e8, sunInt: 0.35,
     wet: 1.0, rain: 3400, traffic: 0.6, buildingTint: 0x28324a, windowGlow: 1.0, lampGlow: 1.6,
-    cone: 0.15, pool: 0.32, bloom: 0.85, exposure: 1.15, sat: 1.0, contrast: 1.14, tint: [0.96, 0.98, 1.1], maxSpeed: 58, target: 2000, grip: 0.62, storm: true
+    cone: 0.15, pool: 0.32, bloom: 0.66, exposure: 1.15, sat: 1.0, contrast: 1.14, tint: [0.96, 0.98, 1.1], maxSpeed: 58, target: 2000, grip: 0.62, storm: true
   }
 ];
 
@@ -402,7 +402,7 @@ void main(){
     vec3 g = floor(d * 420.0);
     float n = hash(g);
     float tw = 0.65 + 0.35 * sin(uTime * 1.7 + n * 30.0);
-    col += vec3(step(0.9975, n)) * uStars * tw * smoothstep(0.02, 0.35, d.y) * 1.6;
+    col += vec3(step(0.9982, n)) * uStars * tw * smoothstep(0.02, 0.35, d.y) * 0.85;
   }
   gl_FragColor = vec4(col, 1.0);
 }`;
@@ -771,7 +771,7 @@ function createCity(scene, glowTex, noiseTex, rainTex) {
         const off = (k === 0 ? -0.62 : 0.62);
         dummy.position.set(c.x + off, 0.72, fz);
         dummy.rotation.set(0, 0, 0);
-        dummy.scale.set(c.oncoming ? 1.5 : 1.0, c.oncoming ? 1.5 : 0.75, 1);
+        dummy.scale.set(c.oncoming ? 1.05 : 0.8, c.oncoming ? 1.05 : 0.6, 1);
         dummy.updateMatrix();
         lights.setMatrixAt(i * 2 + k, dummy.matrix);
       }
@@ -787,8 +787,8 @@ function createCity(scene, glowTex, noiseTex, rainTex) {
   const rainGeo = new THREE.BufferGeometry();
   rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
   const rainMat = new THREE.PointsMaterial({
-    map: rainTex, size: 1.25, transparent: true, opacity: 0.5, depthWrite: false,
-    color: 0xc8dcf2, sizeAttenuation: true, blending: THREE.AdditiveBlending
+    map: rainTex, size: 11, transparent: true, opacity: 0.38, depthWrite: false,
+    color: 0xc8dcf2, sizeAttenuation: false, blending: THREE.AdditiveBlending
   });
   const rain = new THREE.Points(rainGeo, rainMat);
   rain.frustumCulled = false;
@@ -862,7 +862,7 @@ function createCar(glowTex) {
     transparent: true, opacity: 0.78, envMapIntensity: 1.6
   });
   const tyre = new THREE.MeshStandardMaterial({ color: 0x0b0c0f, roughness: 0.95, metalness: 0.05 });
-  const rim = new THREE.MeshStandardMaterial({ color: 0x98a2ad, metalness: 0.8, roughness: 0.45 });
+  const rim = new THREE.MeshStandardMaterial({ color: 0x8b95a0, metalness: 0.65, roughness: 0.6 });
   const headMat = new THREE.MeshStandardMaterial({
     color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 4.0, roughness: 0.2
   });
@@ -960,7 +960,7 @@ function createCar(glowTex) {
   function setLevel(lv) {
     const night = lv.windowGlow > 0.7 ? 1 : 0;
     under.material.opacity = night ? 0.6 : 0.28;
-    fillLight.intensity = night ? 5 : 1.2;
+    fillLight.intensity = night ? 2.6 : 0.9;
     spot.intensity = night ? 90 : 10;
     headMat.emissiveIntensity = night ? 2.6 : 1.4;
     tailMat.emissiveIntensity = night ? 1.7 : 1.1;
@@ -1096,7 +1096,7 @@ function applyQuality() {
   const rt = road.getRenderTarget && road.getRenderTarget();
   if (rt && rt.setSize) rt.setSize(q.refl, q.refl);
   bloom.enabled = q.bloom && q.tier > 0;
-  city.rainMat.size = q.tier >= 2 ? 1.25 : 1.6;
+  city.rainMat.size = q.tier >= 2 ? 11 : 8;
   city.M.cone.visible = city.level.cone > 0.001 && q.tier > 0;
   city.M.pool.visible = city.level.pool > 0.001;
   onResize();
@@ -1168,7 +1168,7 @@ function applyLevel(i, keepPosition) {
   renderer.toneMappingExposure = lv.exposure;
 
   if (envRT) envRT.dispose();
-  envRT = pmrem.fromScene(envScene, 0.06);
+  envRT = pmrem.fromScene(envScene, 0);
   scene.environment = envRT.texture;
 
   $('lvlName').innerHTML = `Nível ${state.level + 1} · ${lv.name}<small>${lv.sub}</small>`;
@@ -1358,11 +1358,11 @@ function frame() {
   state.shake = Math.max(0, state.shake - dt * 6);
   camPos.set(
     state.x * 0.72 + shakeX,
-    4.1 + state.speed * 0.010 + shakeY,
-    state.z + 9.4 + state.speed * 0.045
+    4.0 + state.speed * 0.008 + shakeY,
+    state.z + 9.2 + state.speed * 0.016
   );
-  camera.position.lerp(camPos, 1 - Math.exp(-7 * dt));
-  camLook.set(state.x * 0.85, 1.35, state.z - 18);
+  camera.position.lerp(camPos, 1 - Math.exp(-13 * dt));
+  camLook.set(state.x * 0.8, 1.15, state.z - 15);
   camera.lookAt(camLook);
   camera.fov = damp(camera.fov, (window.innerWidth / window.innerHeight < 1 ? 74 : 62) + state.speed * 0.11, 3, dt);
   camera.updateProjectionMatrix();
