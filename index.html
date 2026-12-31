@@ -123,6 +123,12 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
 .go-card .score{font-size:40px;font-weight:800;margin:10px 0 2px;letter-spacing:-.02em}
 .go-card .best{font-size:11px;color:#7fe6d6;letter-spacing:.1em;text-transform:uppercase;margin-bottom:18px}
 .go-actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+.qrow{display:flex;align-items:center;gap:10px;margin:0 0 14px;flex-wrap:wrap}
+.qrow>span{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--muted)}
+.qrow .chips{margin:0}
+.qchip{background:rgba(255,255,255,.05);border:1px solid rgba(120,155,235,.25);color:var(--muted);
+  border-radius:9px;padding:7px 12px;font-size:11px;cursor:pointer;letter-spacing:.06em}
+.qchip.on{background:linear-gradient(160deg,var(--blue),#1b45b8);color:#fff;border-color:transparent}
 .hint{margin-top:16px;font-size:11px;color:#7d8cab;letter-spacing:.05em;line-height:1.6}
 #loading{position:fixed;inset:0;z-index:30;display:grid;place-items:center;background:#05070d;
   transition:opacity .6s ease}
@@ -168,6 +174,7 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
     <h1>Avenida Unity</h1>
     <p class="sub">500 níveis gerados de raiz: cidade, hora do dia, clima, piso e dificuldade mudam de nível para nível. Acelera, trava e desvia-te do trânsito. Piso molhado com reflexos, neon, luz volumétrica e correção de cor cinematográfica.</p>
     <div class="modes" id="modes"></div>
+    <div class="qrow"><span>Gráficos</span><div class="chips" id="quality"></div></div>
     <div class="levels" id="levels"></div>
     <div id="selInfo"></div>
     <div class="cta">
@@ -457,6 +464,28 @@ function makeRainSprite() {
   x.fillStyle = g; x.fillRect(2, 0, 3, H);
   const t = new THREE.CanvasTexture(c);
   t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+
+// Asphalt with lane markings, used when the planar reflection is off.
+function makeRoadTexture() {
+  const W = 256, H = 512, c = makeCanvas(W, H), x = c.getContext('2d');
+  x.fillStyle = '#1a2028'; x.fillRect(0, 0, W, H);
+  for (let i = 0; i < 5000; i++) {
+    const v = 20 + Math.random() * 45;
+    x.fillStyle = `rgba(${v},${v + 3},${v + 8},${0.25 + Math.random() * 0.4})`;
+    x.fillRect(Math.random() * W, Math.random() * H, 1 + Math.random() * 2, 1 + Math.random() * 2);
+  }
+  const m = W / 28;                        // pixels per metre across the road
+  const line = (xm, wm) => { x.fillStyle = '#d9e2ec'; x.fillRect(xm * m - wm * m / 2, 0, wm * m, H); };
+  line(0.8, 0.32); line(27.2, 0.32);       // edge lines
+  const dashH = (7 / 40) * H;              // 7 m of dash in a 40 m tile
+  for (const xm of [7, 14, 21]) {
+    x.fillStyle = '#cfd8e2';
+    x.fillRect(xm * m - 0.16 * m / 2, 0, 0.16 * m, dashH);
+  }
+  const t = texFrom(c, true);
+  t.repeat.set(1, 19);
   return t;
 }
 
@@ -935,6 +964,7 @@ function createCity(scene, glowTex, noiseTex, rainTex) {
     M, tiles, traffic, rain, rainMat, cars,
     buildWorld, layoutTile, recycle, applyLevel, resetTraffic, updateTraffic,
     setRain, updateRain,
+    lightsVisible(on) { lights.visible = !!on; },
     get level() { return level; }
   };
 }
@@ -1189,6 +1219,15 @@ road.rotation.x = -Math.PI / 2;
 road.position.y = 0;
 scene.add(road);
 
+// fallback road for the lightest quality preset (no second scene render)
+const plainRoad = new THREE.Mesh(
+  new THREE.PlaneGeometry(ROAD_HALF * 2, 760).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: makeRoadTexture(), color: 0x9aa6b4, fog: true })
+);
+plainRoad.position.y = 0;
+plainRoad.visible = false;
+scene.add(plainRoad);
+
 // ---- city + car
 const city = createCity(scene, glowTex, noiseTex, rainTex);
 const car = createCar(glowTex);
@@ -1228,34 +1267,64 @@ const cc = new ShaderPass(ColorCorrectShader);
 composer.addPass(cc);
 
 // ---- quality tiers
+const Q_PRESETS = [
+  { name: 'Leve', dpr: 1, refl: 0, reflEvery: 1, bloom: false, bloomScale: 0.5, cones: false, rain: 0.3, glow: false },
+  { name: 'Médio', dpr: Math.min(window.devicePixelRatio || 1, 1.35), refl: 192, reflEvery: 3, bloom: true, bloomScale: 0.5, cones: false, rain: 0.6, glow: true },
+  { name: 'Alto', dpr: Math.min(window.devicePixelRatio || 1, 2), refl: 512, reflEvery: 1, bloom: true, bloomScale: 1, cones: true, rain: 1, glow: true }
+];
+
 const q = {
   tier: isMobile ? 1 : 2,
-  dpr: Math.min(window.devicePixelRatio || 1, isMobile ? 1.6 : 2),
-  refl: isMobile ? 256 : 512,
-  bloom: true
+  auto: true,
+  dpr: 1, refl: 0, reflEvery: 1, bloom: true, bloomScale: 1, cones: true, rain: 1, glow: true
 };
 function applyQuality() {
-  q.dpr = q.tier >= 2 ? Math.min(window.devicePixelRatio || 1, 2)
-    : q.tier === 1 ? Math.min(window.devicePixelRatio || 1, 1.5) : 1;
+  const preset = Q_PRESETS[clamp(q.tier, 0, 2)];
+  q.dpr = preset.dpr;
+  q.refl = preset.refl;
+  q.reflEvery = preset.reflEvery;
+  q.bloom = preset.bloom;
+  q.bloomScale = preset.bloomScale;
+  q.cones = preset.cones;
+  q.rain = preset.rain;
+  q.glow = preset.glow;
+
   renderer.setPixelRatio(q.dpr);
-  q.refl = q.tier >= 2 ? 512 : q.tier === 1 ? 256 : 128;
+
+  // planar reflection: off = no second scene render at all
   const rt = road.getRenderTarget && road.getRenderTarget();
-  if (rt && rt.setSize) rt.setSize(q.refl, q.refl);
-  bloom.enabled = q.bloom && q.tier > 0;
-  city.rainMat.size = q.tier >= 2 ? 11 : 8;
-  city.M.cone.visible = city.level.cone > 0.001 && q.tier > 0;
-  city.M.pool.visible = city.level.pool > 0.001;
+  if (rt && rt.setSize && q.refl > 0) rt.setSize(q.refl, q.refl);
+  road.visible = q.refl > 0;
+  plainRoad.visible = q.refl <= 0;
+  const lvNow = (LEVELS[state.level] || LEVELS[0]);
+  const wetNow = lvNow.wet || 0;
+  plainRoad.material.color.setRGB(0.55 + 0.25 * wetNow, 0.6 + 0.25 * wetNow, 0.68 + 0.22 * wetNow);
+
+  bloom.enabled = q.bloom;
+  bloom.strength = (LEVELS[state.level] || LEVELS[0]).bloom * (q.tier >= 2 ? 1 : 0.8);
+
+  city.M.cone.visible = q.cones && (city.level.cone || 0) > 0.001;
+  city.M.pool.visible = q.tier > 0 && (city.level.pool || 0) > 0.001;
+  city.M.sign.visible = true;
+  city.lightsVisible && city.lightsVisible(q.glow);
+  const rainBase = (LEVELS[state.level] || LEVELS[0]).rain || 0;
+  city.setRain(Math.round(rainBase * q.rain), state.z);
+
   onResize();
-  emit('quality', { tier: q.tier, dpr: q.dpr, reflection: q.refl, bloom: bloom.enabled });
+  emit('quality', { tier: q.tier, dpr: q.dpr, reflection: q.refl, bloom: bloom.enabled, name: preset.name });
+  const chip = document.querySelector('#quality .qchip.on');
+  if (chip) chip.classList.remove('on');
+  const sel = document.querySelectorAll('#quality .qchip')[q.auto ? 3 : q.tier];
+  if (sel) sel.classList.add('on');
 }
 
-// reflection is the most expensive pass: skip frames on the lowest tier
+// reflection is the most expensive pass: cadence comes from the quality preset
 const origReflect = road.onBeforeRender.bind(road);
 let reflFrame = 0;
-road.onBeforeRender = function (r, s, c) {
+road.onBeforeRender = function (r, sc, c) {
   reflFrame++;
-  if (q.tier === 0 && (reflFrame % 6) !== 0) return;   // weak devices: reflection 10x/s
-  origReflect(r, s, c);
+  if (q.reflEvery > 1 && (reflFrame % q.reflEvery) !== 0) return;
+  origReflect(r, sc, c);
 };
 
 // ---- game modes
@@ -1341,6 +1410,7 @@ function applyLevel(i, keepPosition) {
   $('distBox').innerHTML = `Distância<b><span id="dist">0</span> m</b>`;
   $('prog').style.width = '0%';
   emit('level', { level: lv, index: state.level });
+  applyQuality();
 }
 
 // ---- HUD
@@ -1427,6 +1497,26 @@ let selected = 0;
 try { selected = Math.min(parseInt(localStorage.getItem('unityrace.progress') || '0', 10) || 0, LEVEL_COUNT - 1); } catch (e) { selected = 0; }
 let chapter = Math.floor(selected / 50);
 
+function buildQualityChips() {
+  const wrap = $('quality');
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  ['Leve', 'Médio', 'Alto', 'Auto'].forEach((label, i) => {
+    const b = document.createElement('button');
+    b.className = 'qchip' + ((q.auto ? i === 3 : i === q.tier) ? ' on' : '');
+    b.textContent = label;
+    b.onclick = () => {
+      if (i === 3) { q.auto = true; q.tier = isMobile ? 1 : 2; }
+      else { q.auto = false; q.tier = i; }
+      try { localStorage.setItem('unityrace.quality', i === 3 ? 'auto' : String(i)); } catch (e) { }
+      applyQuality();
+      buildQualityChips();
+      toast('QUALIDADE ' + label.toUpperCase(), i === 3 ? 'Escolhida automaticamente' : 'Escolhida por ti');
+    };
+    wrap.appendChild(b);
+  });
+}
+
 function buildModeChips() {
   const wrap = $('modes');
   wrap.innerHTML = '';
@@ -1471,6 +1561,7 @@ function buildLevelCards() {
   $('nextBtn').textContent = `Nível ${selected + 1} · ${lv.name}`;
   $('selInfo').textContent = `${lv.name} — ${lv.sub} · objetivo ${lv.target} m`;
   buildModeChips();
+  buildQualityChips();
 }
 
 $('playBtn').addEventListener('click', () => startRun(selected));
@@ -1630,6 +1721,7 @@ function frame() {
   sky.position.set(camera.position.x, 0, camera.position.z);
   ground.position.z = state.z - 300;
   road.position.z = state.z - 300;
+  plainRoad.position.z = state.z - 300;
   city.recycle(state.z);
   city.updateTraffic(dt, state.z);
   city.updateRain(dt, state.z);
@@ -1660,8 +1752,9 @@ function frame() {
   frames++; fpsT += dt;
   if (fpsT > 1.2) {
     fps = frames / fpsT; frames = 0; fpsT = 0;
-    if (q.tier > 0 && fps < 40 && downgrades < 2) {
-      q.tier--; downgrades++; applyQuality();
+    if (q.auto && q.tier > 0 && fps < 46) {
+      q.tier--; applyQuality();
+      if (q.tier === 0) toast('QUALIDADE LEVE', 'O aparelho estava a engasgar');
     }
     if ($('fps').style.display === 'block') $('fps').textContent = fps.toFixed(0) + ' fps · tier ' + q.tier;
   }
@@ -1671,6 +1764,11 @@ function frame() {
 const params = new URLSearchParams(location.search);
 const AUTO = params.get('auto') === '1';
 if (params.get('debug') === '1') $('fps').style.display = 'block';
+try {
+  const savedQ = localStorage.getItem('unityrace.quality');
+  if (savedQ === null || savedQ === 'auto') { q.auto = true; q.tier = isMobile ? 1 : 2; }
+  else { const n = parseInt(savedQ, 10); if (!isNaN(n)) { q.auto = false; q.tier = clamp(n, 0, 2); } }
+} catch (e) { }
 if (params.get('quality') !== null) {
   const qt = parseInt(params.get('quality'), 10);
   if (!isNaN(qt)) q.tier = clamp(qt, 0, 2);
@@ -1719,6 +1817,7 @@ window.UnityRace = {
 };
 
 
+/*10_COLLISION_MODULE*/
 /* =============================================================================
  * 10_collision.js — EQUIPA COLISÃO
  * Sistema de colisão completo para o Unity Race.
@@ -1750,7 +1849,7 @@ window.UnityRace = {
 (function () {
   'use strict';
 
-  var VERSION = '1.0.0';
+  var VERSION = '1.1.0';
 
   /* ------------------------------------------------------------------ config */
   var CFG = {
@@ -2326,8 +2425,13 @@ window.UnityRace = {
     try {
       var s = document.querySelector('script[type="module"]');
       var txt = s && s.textContent ? s.textContent : '';
-      legacyWall = txt.indexOf('const wall = ROAD_HALF - 2.2') >= 0;
-      legacyTraffic = txt.indexOf('c.z += c.oncoming ? 14 : -14') >= 0;
+      // Procurar SÓ no código anterior a este módulo: o nosso próprio texto
+      // contém estes literais e dava sempre positivo.
+      var cut = txt.indexOf('/*10_COLLISION_MODULE*/');
+      if (cut < 0) cut = txt.indexOf('window.UnityRace = {');
+      var head = cut > 0 ? txt.slice(0, cut) : txt;
+      legacyWall = head.indexOf('const wall = ROAD_HALF - 2.2') >= 0;
+      legacyTraffic = head.indexOf('c.z += c.oncoming ? 14 : -14') >= 0;
     } catch (e) { legacyWall = true; legacyTraffic = true; }
   }
 
@@ -2893,7 +2997,17 @@ window.UnityRace = {
     }
 
     /* --------------------------------------------------------- estado do dano */
-    var dmg = { health: 1, front: 0, rear: 0, left: 0, right: 0, partsGone: 0 };
+    var dmg = { health: 1, points: 0, front: 0, rear: 0, left: 0, right: 0, partsGone: 0 };
+    // balanceamento: 100 pontos = carro destruído. 1 embate forte ≈ 15 pontos
+    // (≈ 7 embates fortes para acabar). O integrador pode afinar em runtime:
+    // UnityRace.damage.balance.scale = 1.5  (mais dano) ou 0.6 (menos dano)
+    var balance = { scale: 1, minPoints: 2.5, maxPoints: 17 };
+    function severity(force) {
+      var f = Math.abs(force || 0);
+      // aceita m/s (embate a 26 m/s) ou gravidade 0..1 (0.8 = forte)
+      var pts = f <= 1.5 ? f * 16 : f * 0.58;
+      return clamp(pts, balance.minPoints, balance.maxPoints);
+    }
     var selfApply = true;
     var smokeTimer = 0, tAcc = 0;
 
@@ -2948,7 +3062,7 @@ window.UnityRace = {
     function updateHud(dt) {
       if (!hudEl) return;
       hudFlash = Math.max(0, hudFlash - dt * 2.2);
-      var pct = Math.round(overall() * 100);
+      var pct = Math.round(clamp(dmg.points, 0, 100));
       hudFill.style.width = pct + '%';
       hudPct.textContent = pct + '%' + (dmg.partsGone ? ' · ' + dmg.partsGone + ' peça' + (dmg.partsGone > 1 ? 's' : '') : '');
       hudPct.style.color = pct > 65 ? '#ff8a95' : (pct > 30 ? '#ffd166' : '#eaf1ff');
@@ -2961,14 +3075,23 @@ window.UnityRace = {
 
     function hit(wx, wy, wz, wdx, wdz, force) {
       if (!body) return;
+      if (wx && typeof wx === 'object') {
+        var o = wx;
+        var dxx = (o.dx !== undefined) ? o.dx : ((o.normalX !== undefined) ? o.normalX : 0);
+        var dzz = (o.dz !== undefined) ? o.dz : -1;
+        return hit(o.x, (o.y !== undefined ? o.y : 0.7), o.z, dxx, dzz,
+          (o.impact !== undefined ? o.impact : (o.force !== undefined ? o.force : 1)));
+      }
       var now = performance.now();
-      if (now - lastHit < 90) return;          // não empilha amolgadelas no mesmo frame
+      if (now - lastHit < 40) return;          // não empilha amolgadelas no mesmo frame
       lastHit = now;
 
-      var f = clamp(force / 24, 0.06, 1);
+      var f = force <= 1.5 ? clamp(force, 0.12, 1) : clamp(force / 24, 0.12, 1);
       var p = w2l(wx, wy, wz, tmpL);
       var d = d2l(wdx, 0, wdz, tmpD);
-      if (p.length() > 4.5) return;            // contacto fora do carro
+      if (p.length() > 4.5) {                   // contacto fora do carro: encosta à chapa
+        p.set(clamp(p.x, -1.1, 1.1), clamp(p.y, 0.25, 1.5), clamp(p.z, -2.5, 2.5));
+      }
 
       // ---- amolgadela geométrica
       var amp = 0.05 + 0.26 * f;
@@ -2982,7 +3105,8 @@ window.UnityRace = {
       else if (p.z < -0.4) dmg.rear = clamp(dmg.rear + f * 0.7, 0, 1);
       if (p.x < -0.25) dmg.left = clamp(dmg.left + f * 0.7, 0, 1);
       else if (p.x > 0.25) dmg.right = clamp(dmg.right + f * 0.7, 0, 1);
-      dmg.health = clamp(dmg.health - (0.05 + 0.20 * f), 0, 1);
+      dmg.points = clamp(dmg.points + severity(force) * balance.scale, 0, 100);
+      dmg.health = 1 - dmg.points / 100;
 
       // ---- peças a saltar
       var wd = new V3(wdx, 0, wdz);
@@ -3058,7 +3182,7 @@ window.UnityRace = {
       }
       for (var d = 0; d < debris.length; d++) if (debris[d].mesh.parent) debris[d].mesh.parent.remove(debris[d].mesh);
       debris.length = 0;
-      dmg.health = 1; dmg.front = 0; dmg.rear = 0; dmg.left = 0; dmg.right = 0; dmg.partsGone = 0;
+      dmg.health = 1; dmg.points = 0; dmg.front = 0; dmg.rear = 0; dmg.left = 0; dmg.right = 0; dmg.partsGone = 0;
       sparks.clear(); smoke.clear();
       if (glass) glass.visible = true;
       for (var w = 0; w < hubs.length; w++) { hubs[w].rotation.y = 0; hubs[w].rotation.z = 0; }
@@ -3115,6 +3239,8 @@ window.UnityRace = {
       hit: hit,
       selfApply: selfApply,
       get health() { return dmg.health; },
+      get points() { return dmg.points; },
+      balance: balance,
       get power() { return powerF(); },
       get grip() { return gripF(); },
       get steerPull() { return pullF(); },
