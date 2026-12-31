@@ -1254,7 +1254,7 @@ const origReflect = road.onBeforeRender.bind(road);
 let reflFrame = 0;
 road.onBeforeRender = function (r, s, c) {
   reflFrame++;
-  if (q.tier === 0 && (reflFrame % 3) !== 0) return;
+  if (q.tier === 0 && (reflFrame % 6) !== 0) return;   // weak devices: reflection 10x/s
   origReflect(r, s, c);
 };
 
