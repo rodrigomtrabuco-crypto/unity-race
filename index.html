@@ -1625,6 +1625,40 @@ function onResize() {
 addEventListener('resize', onResize);
 addEventListener('orientationchange', () => setTimeout(onResize, 250));
 
+// ---- driving physics: a car, not an arcade racer.
+// Pull is strongest low down and fades as speed builds; the rear tyres can only
+// put so much of it down; braking is about 1g; drag rises with the square of speed.
+const BRAKE_ACCEL = 10.5;                 // m/s^2, ~1.07g on good tyres
+const TRACTION_ACCEL = 6.9;               // m/s^2, grip-limited launch
+const TORQUE_ACCEL = 8.2;                 // m/s^2, peak engine pull in first gear
+
+function driveAccel(v, maxS) {
+  const k = clamp(v / maxS, 0, 1);
+  const torque = TORQUE_ACCEL * (1 - 0.82 * Math.pow(k, 1.9));
+  const traction = v < 22 ? TRACTION_ACCEL : 99;
+  return Math.max(0.35, Math.min(torque, traction));
+}
+
+function dragAccel(v, maxS) {
+  const k = clamp(v / maxS, 0, 1);
+  return 0.22 + 0.62 * k * k;             // rolling resistance + aero
+}
+
+// analytic acceleration test, so the numbers can be checked on the live page
+function simAccel(maxS) {
+  const dt = 1 / 60;
+  let v = 0, t = 0, t100 = null, t200 = null;
+  for (let i = 0; i < 3600; i++) {
+    v = Math.min(maxS, v + (driveAccel(v, maxS) - dragAccel(v, maxS)) * dt);
+    t += dt;
+    if (t100 === null && v * 3.6 >= 100) t100 = +t.toFixed(2);
+    if (t200 === null && v * 3.6 >= 200) t200 = +t.toFixed(2);
+    if (v >= maxS - 0.02) break;
+  }
+  return { maxSpeedKmh: Math.round(maxS * 3.6), t0to100: t100, t0to200: t200,
+           tToTop: +t.toFixed(1), topKmh: Math.round(v * 3.6) };
+}
+
 // ---- main loop
 const clock = new THREE.Clock();
 let elapsed = 0, frames = 0, fpsT = 0, fps = 60, downgrades = 0;
@@ -1642,13 +1676,12 @@ function frame() {
     readTouch();
     if (AUTO) { input.gas = true; input.steer = Math.sin(elapsed * 0.55) * 0.55; }
 
-    // --- longitudinal: throttle, brake, engine braking, weight
+    // --- longitudinal: real torque curve, traction limit, ~1g braking, aero drag
     const maxS = lv.maxSpeed;
-    const accel = 15.5 + 9 * (1 - state.speed / maxS);
-    if (input.gas) state.speed += accel * dt;
-    if (input.brake) state.speed -= 30 * dt;
-    if (input.hand) state.speed -= 16 * dt;
-    state.speed -= (1.4 + state.speed * 0.022) * dt;
+    if (input.gas) state.speed += driveAccel(state.speed, maxS) * dt;
+    if (input.brake) state.speed -= (state.speed > 1 ? BRAKE_ACCEL : 6) * dt;
+    if (input.hand) state.speed -= 5.5 * dt;
+    state.speed -= dragAccel(state.speed, maxS) * dt;
     state.speed = clamp(state.speed, 0, maxS);
 
     // --- steering: yaw rate builds with speed, then the car starts to slide
@@ -1811,7 +1844,7 @@ window.UnityRace = {
   version: '1.1.0',
   THREE, renderer, scene, camera, composer, bloom, cc,
   car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks, road, sky, hemi, sun, fill,
-  applyLevel, startRun, toast, emit, endRun, MODES,
+  applyLevel, startRun, toast, emit, endRun, MODES, simAccel,
   on(event, fn) { (hooks[event] || (hooks[event] = [])).push(fn); return fn; },
   get level() { return LEVELS[state.level]; }
 };
