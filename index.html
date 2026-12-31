@@ -926,7 +926,7 @@ function createCar(glowTex) {
     transparent: true, opacity: 0.78, envMapIntensity: 1.6
   });
   const tyre = new THREE.MeshStandardMaterial({ color: 0x0b0c0f, roughness: 0.95, metalness: 0.05 });
-  const rim = new THREE.MeshStandardMaterial({ color: 0x6d757e, metalness: 0.5, roughness: 0.72 });
+  const rim = new THREE.MeshStandardMaterial({ color: 0x4a5057, metalness: 0.3, roughness: 0.85 });
   const headMat = new THREE.MeshStandardMaterial({
     color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 4.0, roughness: 0.2
   });
@@ -1052,7 +1052,7 @@ function createCar(glowTex) {
   function setLevel(lv) {
     const night = lv.windowGlow > 0.7 ? 1 : 0;
     under.material.opacity = night ? 0.6 : 0.28;
-    fillLight.intensity = night ? 1.5 : 0.5;
+    fillLight.intensity = night ? 1.1 : 0.4;
     spot.intensity = night ? 90 : 10;
     headMat.emissiveIntensity = night ? 2.6 : 1.4;
     tailMat.emissiveIntensity = night ? 1.7 : 1.1;
@@ -1192,6 +1192,7 @@ function applyQuality() {
   city.M.cone.visible = city.level.cone > 0.001 && q.tier > 0;
   city.M.pool.visible = city.level.pool > 0.001;
   onResize();
+  emit('quality', { tier: q.tier, dpr: q.dpr, reflection: q.refl, bloom: bloom.enabled });
 }
 
 // reflection is the most expensive pass: skip frames on the lowest tier
@@ -1211,6 +1212,16 @@ const state = {
   heading: 0, slipX: 0, slipZ: 0, hitFlash: 0, hits: 0
 };
 try { state.best = JSON.parse(localStorage.getItem('unityrace.best') || '{}'); } catch (e) { state.best = {}; }
+
+// ---- integration hooks (specialist modules plug in here; see README in src/)
+const hooks = { frame: [], level: [], collision: [], damage: [], quality: [] };
+function emit(name, payload) {
+  const list = hooks[name];
+  if (!list) return;
+  for (let i = 0; i < list.length; i++) {
+    try { list[i](payload); } catch (e) { console.warn('hook ' + name + ' failed', e); }
+  }
+}
 
 function saveBest() {
   try { localStorage.setItem('unityrace.best', JSON.stringify(state.best)); } catch (e) { }
@@ -1267,6 +1278,7 @@ function applyLevel(i, keepPosition) {
   $('lvlName').innerHTML = `Nível ${state.level + 1}/${LEVEL_COUNT} · ${lv.name}<small>${lv.sub}</small>`;
   $('distBox').innerHTML = `Distância<b><span id="dist">0</span> m</b>`;
   $('prog').style.width = '0%';
+  emit('level', { level: lv, index: state.level });
 }
 
 // ---- HUD
@@ -1468,7 +1480,10 @@ function frame() {
     const wall = ROAD_HALF - 2.2;
     if (Math.abs(state.x) > wall) {
       state.x = Math.sign(state.x) * wall;
-      if (Math.abs(vx) > 3) { state.shake = Math.min(0.5, Math.abs(vx) * 0.03); state.hitFlash = 1; }
+      if (Math.abs(vx) > 3) {
+        state.shake = Math.min(0.5, Math.abs(vx) * 0.03); state.hitFlash = 1;
+        emit('collision', { kind: 'wall', x: state.x, z: state.z, impact: Math.abs(vx), normalX: -Math.sign(state.x), speed: state.speed });
+      }
       state.slipX = -state.slipX * 0.4;
       state.speed *= 0.72;
     }
@@ -1486,6 +1501,10 @@ function frame() {
           state.hitFlash = 1;
           state.hits++;
           c.z += c.oncoming ? 14 : -14;
+          emit('collision', {
+            kind: 'traffic', x: state.x, z: state.z, otherX: c.x, otherZ: c.z,
+            impact: rel, normalX: Math.sign(dx || 1), speed: state.speed, oncoming: c.oncoming
+          });
           break;
         }
       }
@@ -1552,6 +1571,8 @@ function frame() {
   // --- render
   if (bloom.enabled) composer.render(); else renderer.render(scene, camera);
 
+  emit('frame', { dt, speed: state.speed, x: state.x, z: state.z, heading: state.heading });
+
   // --- hud + fps
   updateHud(dt);
   frames++; fpsT += dt;
@@ -1587,6 +1608,17 @@ let bootFrames = 0;
   requestAnimationFrame(hideLoader);
 })();
 if (params.get('autostart') === '1') startRun(parseInt(params.get('level') || '0', 10) || 0);
+
+
+// ---- public surface for specialist modules (integrated files run after this one)
+window.UnityRace = {
+  version: '1.1.0',
+  THREE, renderer, scene, camera, composer, bloom, cc,
+  car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks,
+  applyLevel, startRun, toast, emit,
+  on(event, fn) { (hooks[event] || (hooks[event] = [])).push(fn); return fn; },
+  get level() { return LEVELS[state.level]; }
+};
 
 </script>
 </body>
