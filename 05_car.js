@@ -119,7 +119,7 @@ function createCar(glowTex) {
 
   // ---- underglow
   const under = new THREE.Mesh(
-    new THREE.PlaneGeometry(3.2, 5.6).rotateX(-Math.PI / 2),
+    new THREE.PlaneGeometry(2.7, 4.9).rotateX(-Math.PI / 2),
     new THREE.MeshBasicMaterial({
       map: glowTex, color: 0x22e6d0, transparent: true, opacity: 0.55,
       depthWrite: false, blending: THREE.AdditiveBlending
@@ -141,7 +141,7 @@ function createCar(glowTex) {
   let spin = 0;
   function setLevel(lv) {
     const night = lv.windowGlow > 0.7 ? 1 : 0;
-    under.material.opacity = night ? 0.6 : 0.28;
+    under.material.opacity = night ? 0.55 : 0.07;
     fillLight.intensity = night ? 1.1 : 0.4;
     spot.intensity = night ? 90 : 10;
     headMat.emissiveIntensity = night ? 2.6 : 1.4;

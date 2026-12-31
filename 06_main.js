@@ -405,39 +405,8 @@ function frame() {
     state.z += vz * dt;
     state.distance += Math.max(0, state.speed) * dt;
 
-    // --- kerb / buildings / poles / parked cars: the road edge is a wall
-    const wall = ROAD_HALF - 2.2;
-    if (Math.abs(state.x) > wall) {
-      state.x = Math.sign(state.x) * wall;
-      if (Math.abs(vx) > 3) {
-        state.shake = Math.min(0.5, Math.abs(vx) * 0.03); state.hitFlash = 1;
-        emit('collision', { kind: 'wall', x: state.x, z: state.z, impact: Math.abs(vx), normalX: -Math.sign(state.x), speed: state.speed });
-      }
-      state.slipX = -state.slipX * 0.4;
-      state.speed *= 0.72;
-    }
-
-    // --- traffic collisions
-    if (state.speed > 1) {
-      for (let ci = 0; ci < city.cars.length; ci++) {
-        const c = city.cars[ci];
-        const dz = c.z - state.z, dx = c.x - state.x;
-        if (Math.abs(dz) < 3.4 && Math.abs(dx) < 1.85) {
-          const rel = Math.abs(state.speed) * (c.oncoming ? 1.6 : 0.7);
-          state.speed *= 0.24;
-          state.slipX += Math.sign(dx || 1) * Math.min(9, rel * 0.25);
-          state.shake = Math.min(0.9, 0.25 + rel * 0.05);
-          state.hitFlash = 1;
-          state.hits++;
-          c.z += c.oncoming ? 14 : -14;
-          emit('collision', {
-            kind: 'traffic', x: state.x, z: state.z, otherX: c.x, otherZ: c.z,
-            impact: rel, normalX: Math.sign(dx || 1), speed: state.speed, oncoming: c.oncoming
-          });
-          break;
-        }
-      }
-    }
+    // collisions (car vs traffic, kerbs, poles, buildings, parked cars) are
+    // handled by the collision module (src/10_collision.js) on the 'frame' hook.
 
     // --- level complete
     if (state.distance >= lv.target) {
@@ -497,10 +466,11 @@ function frame() {
   cc.uniforms.uFlash.value = Math.max(state.flash, state.hitFlash * 0.55);
   renderer.toneMappingExposure = lv.exposure * (1 + state.flash * 0.4);
 
+  // --- frame hook runs before drawing so modules can pose the car/camera
+  emit('frame', { dt, speed: state.speed, x: state.x, z: state.z, heading: state.heading });
+
   // --- render
   if (bloom.enabled) composer.render(); else renderer.render(scene, camera);
-
-  emit('frame', { dt, speed: state.speed, x: state.x, z: state.z, heading: state.heading });
 
   // --- hud + fps
   updateHud(dt);
@@ -518,7 +488,10 @@ function frame() {
 const params = new URLSearchParams(location.search);
 const AUTO = params.get('auto') === '1';
 if (params.get('debug') === '1') $('fps').style.display = 'block';
-if (params.get('quality')) { q.tier = clamp(parseInt(params.get('quality'), 10) || 2, 0, 2); }
+if (params.get('quality') !== null) {
+  const qt = parseInt(params.get('quality'), 10);
+  if (!isNaN(qt)) q.tier = clamp(qt, 0, 2);
+}
 
 applyLevel(parseInt(params.get('level') || '0', 10) || 0, false);
 applyQuality();
@@ -543,7 +516,7 @@ if (params.get('autostart') === '1') startRun(parseInt(params.get('level') || '0
 window.UnityRace = {
   version: '1.1.0',
   THREE, renderer, scene, camera, composer, bloom, cc,
-  car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks,
+  car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks, road, sky, hemi, sun, fill,
   applyLevel, startRun, toast, emit,
   on(event, fn) { (hooks[event] || (hooks[event] = [])).push(fn); return fn; },
   get level() { return LEVELS[state.level]; }

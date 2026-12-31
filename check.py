@@ -8,7 +8,8 @@ Exit code 0 = no console errors and both viewports rendered.
 """
 import argparse, http.server, json, os, re, socketserver, subprocess, sys, threading, time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = HERE if os.path.isdir(os.path.join(HERE, "dist")) else os.path.dirname(HERE)
 DIST = os.path.join(ROOT, "dist")
 SHOTS = "/tmp/unity-check"
 CHROME = [

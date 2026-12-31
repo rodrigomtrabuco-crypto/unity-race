@@ -1031,7 +1031,7 @@ function createCar(glowTex) {
 
   // ---- underglow
   const under = new THREE.Mesh(
-    new THREE.PlaneGeometry(3.2, 5.6).rotateX(-Math.PI / 2),
+    new THREE.PlaneGeometry(2.7, 4.9).rotateX(-Math.PI / 2),
     new THREE.MeshBasicMaterial({
       map: glowTex, color: 0x22e6d0, transparent: true, opacity: 0.55,
       depthWrite: false, blending: THREE.AdditiveBlending
@@ -1053,7 +1053,7 @@ function createCar(glowTex) {
   let spin = 0;
   function setLevel(lv) {
     const night = lv.windowGlow > 0.7 ? 1 : 0;
-    under.material.opacity = night ? 0.6 : 0.28;
+    under.material.opacity = night ? 0.55 : 0.07;
     fillLight.intensity = night ? 1.1 : 0.4;
     spot.intensity = night ? 90 : 10;
     headMat.emissiveIntensity = night ? 2.6 : 1.4;
@@ -1500,39 +1500,8 @@ function frame() {
     state.z += vz * dt;
     state.distance += Math.max(0, state.speed) * dt;
 
-    // --- kerb / buildings / poles / parked cars: the road edge is a wall
-    const wall = ROAD_HALF - 2.2;
-    if (Math.abs(state.x) > wall) {
-      state.x = Math.sign(state.x) * wall;
-      if (Math.abs(vx) > 3) {
-        state.shake = Math.min(0.5, Math.abs(vx) * 0.03); state.hitFlash = 1;
-        emit('collision', { kind: 'wall', x: state.x, z: state.z, impact: Math.abs(vx), normalX: -Math.sign(state.x), speed: state.speed });
-      }
-      state.slipX = -state.slipX * 0.4;
-      state.speed *= 0.72;
-    }
-
-    // --- traffic collisions
-    if (state.speed > 1) {
-      for (let ci = 0; ci < city.cars.length; ci++) {
-        const c = city.cars[ci];
-        const dz = c.z - state.z, dx = c.x - state.x;
-        if (Math.abs(dz) < 3.4 && Math.abs(dx) < 1.85) {
-          const rel = Math.abs(state.speed) * (c.oncoming ? 1.6 : 0.7);
-          state.speed *= 0.24;
-          state.slipX += Math.sign(dx || 1) * Math.min(9, rel * 0.25);
-          state.shake = Math.min(0.9, 0.25 + rel * 0.05);
-          state.hitFlash = 1;
-          state.hits++;
-          c.z += c.oncoming ? 14 : -14;
-          emit('collision', {
-            kind: 'traffic', x: state.x, z: state.z, otherX: c.x, otherZ: c.z,
-            impact: rel, normalX: Math.sign(dx || 1), speed: state.speed, oncoming: c.oncoming
-          });
-          break;
-        }
-      }
-    }
+    // collisions (car vs traffic, kerbs, poles, buildings, parked cars) are
+    // handled by the collision module (src/10_collision.js) on the 'frame' hook.
 
     // --- level complete
     if (state.distance >= lv.target) {
@@ -1592,10 +1561,11 @@ function frame() {
   cc.uniforms.uFlash.value = Math.max(state.flash, state.hitFlash * 0.55);
   renderer.toneMappingExposure = lv.exposure * (1 + state.flash * 0.4);
 
+  // --- frame hook runs before drawing so modules can pose the car/camera
+  emit('frame', { dt, speed: state.speed, x: state.x, z: state.z, heading: state.heading });
+
   // --- render
   if (bloom.enabled) composer.render(); else renderer.render(scene, camera);
-
-  emit('frame', { dt, speed: state.speed, x: state.x, z: state.z, heading: state.heading });
 
   // --- hud + fps
   updateHud(dt);
@@ -1613,7 +1583,10 @@ function frame() {
 const params = new URLSearchParams(location.search);
 const AUTO = params.get('auto') === '1';
 if (params.get('debug') === '1') $('fps').style.display = 'block';
-if (params.get('quality')) { q.tier = clamp(parseInt(params.get('quality'), 10) || 2, 0, 2); }
+if (params.get('quality') !== null) {
+  const qt = parseInt(params.get('quality'), 10);
+  if (!isNaN(qt)) q.tier = clamp(qt, 0, 2);
+}
 
 applyLevel(parseInt(params.get('level') || '0', 10) || 0, false);
 applyQuality();
@@ -1638,11 +1611,2590 @@ if (params.get('autostart') === '1') startRun(parseInt(params.get('level') || '0
 window.UnityRace = {
   version: '1.1.0',
   THREE, renderer, scene, camera, composer, bloom, cc,
-  car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks,
+  car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks, road, sky, hemi, sun, fill,
   applyLevel, startRun, toast, emit,
   on(event, fn) { (hooks[event] || (hooks[event] = [])).push(fn); return fn; },
   get level() { return LEVELS[state.level]; }
 };
+
+
+/* =============================================================================
+ * 10_collision.js — EQUIPA COLISÃO
+ * Sistema de colisão completo para o Unity Race.
+ * -----------------------------------------------------------------------------
+ * Regras do contrato respeitadas:
+ *   - zero imports; corre depois do build principal e usa window.UnityRace
+ *   - não toca no render loop: entra pelos hooks 'frame' e 'level'
+ *   - respeita q.tier (0/1/2) e corre em telemóvel (390x844)
+ *
+ * Convenção do jogo: heading h -> frente f = (sin h, -cos h)
+ *                               direita r = (cos h,  sin h)
+ * Tudo é OBB (caixa orientada) no plano XZ.
+ *
+ * O que faz
+ *   1. Colisão precisa carro-carro (OBB + SAT, não caixa alinhada).
+ *   2. Colisão com prédios, postes, carros estacionados, rails e limite da estrada.
+ *   3. Resposta física: separação exacta, impulso com restituição, atrito de
+ *      Coulomb, perda de energia e rotação quando a pancada é fora do centro.
+ *   4. Anti-travessia: subpassos <= 0,30 m (nada atravessa nada, mesmo a 250 km/h).
+ *   5. Anti-tremelique: folga (slop), impulso só com aproximação, sem bias.
+ *   6. O trânsito também é sólido: contra o jogador, contra os estáticos e entre si.
+ *
+ * API pública (em window.UnityRace.collision)
+ *   stats            contadores (contactos, impactos, subpassos, profundidade máx.)
+ *   setKerb(x|null)  liga/desliga o limite de estrada herdado do build 06
+ *   resync()         força releitura dos estáticos da cidade
+ *   probe(state)     profundidade de penetração actual (debug)
+ * ========================================================================== */
+(function () {
+  'use strict';
+
+  var VERSION = '1.0.0';
+
+  /* ------------------------------------------------------------------ config */
+  var CFG = {
+    cellZ: 16,          // largura da bucket de broadphase (eixo z)
+    mass: 1180,         // massa do carro do jogador (kg)
+    massTraffic: 1500,  // massa do trânsito (kg)
+    eCar: 0.18,         // restituição carro-carro
+    eStatic: 0.07,      // restituição contra estáticos
+    mu: 0.62,           // atrito carro-carro
+    muStatic: 0.48,     // atrito contra estáticos
+    slop: 0.006,        // folga anti-tremelique (m)
+    maxSub: 0.30,       // metros por subpasso -> garante zero atravessia
+    maxSteps: 14,
+    iterations: 5,
+    angScale: 0.085,    // quanto um toque fora do centro roda o carro
+    maxSpin: 3.4,       // rad/s
+    spinDamp: 2.8,
+    minImpact: 1.2,     // m/s abaixo disto é raspão, não gera evento
+    hx: 0.97,           // meia-largura do carro do jogador
+    hz: 2.20,           // meia-longitude
+    trafficHX: 0.95,
+    trafficHZ: 2.20
+  };
+
+  /* ------------------------------------------------------------- matemática */
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+  function axesOf(ry) {
+    var c = Math.cos(ry), s = Math.sin(ry);
+    return { ux: c, uz: s, vx: s, vz: -c };     // u = direita, v = frente
+  }
+
+  function makeBox(x, z, hx, hz, ry, type, dyn) {
+    var a = axesOf(ry || 0);
+    return {
+      x: x, z: z, hx: hx, hz: hz, ry: ry || 0,
+      ux: a.ux, uz: a.uz, vx: a.vx, vz: a.vz,
+      ez: hx * Math.abs(a.uz) + hz * Math.abs(a.vz),
+      type: type || 'prop', dyn: !!dyn,
+      vx0: 0, vz0: 0, ref: null, key: null,
+      _s: -1, _lastHit: -999
+    };
+  }
+
+  /* SAT de dois OBB no plano. b é testado em (bx,bz) — permite extrapolar o
+   * trânsito para o instante do subpasso. Normal aponta de a para b. */
+  function sat(a, b, bx, bz) {
+    var dx = bx - a.x, dz = bz - a.z;
+    var best = Infinity, nx = 0, nz = 0, ax, az, ra, rb, d, ov, sgn;
+
+    // eixos de a
+    ax = a.ux; az = a.uz;
+    ra = a.hx;
+    rb = b.hx * Math.abs(b.ux * ax + b.uz * az) + b.hz * Math.abs(b.vx * ax + b.vz * az);
+    d = dx * ax + dz * az; ov = ra + rb - Math.abs(d);
+    if (ov <= 0) return null;
+    sgn = d < 0 ? -1 : 1; best = ov; nx = ax * sgn; nz = az * sgn;
+
+    ax = a.vx; az = a.vz;
+    ra = a.hz;
+    rb = b.hx * Math.abs(b.ux * ax + b.uz * az) + b.hz * Math.abs(b.vx * ax + b.vz * az);
+    d = dx * ax + dz * az; ov = ra + rb - Math.abs(d);
+    if (ov <= 0) return null;
+    if (ov < best) { sgn = d < 0 ? -1 : 1; best = ov; nx = ax * sgn; nz = az * sgn; }
+
+    // eixos de b
+    ax = b.ux; az = b.uz;
+    ra = a.hx * Math.abs(a.ux * ax + a.uz * az) + a.hz * Math.abs(a.vx * ax + a.vz * az);
+    rb = b.hx;
+    d = dx * ax + dz * az; ov = ra + rb - Math.abs(d);
+    if (ov <= 0) return null;
+    if (ov < best) { sgn = d < 0 ? -1 : 1; best = ov; nx = ax * sgn; nz = az * sgn; }
+
+    ax = b.vx; az = b.vz;
+    ra = a.hx * Math.abs(a.ux * ax + a.uz * az) + a.hz * Math.abs(a.vx * ax + a.vz * az);
+    rb = b.hz;
+    d = dx * ax + dz * az; ov = ra + rb - Math.abs(d);
+    if (ov <= 0) return null;
+    if (ov < best) { sgn = d < 0 ? -1 : 1; best = ov; nx = ax * sgn; nz = az * sgn; }
+
+    return { depth: best, nx: nx, nz: nz };
+  }
+
+  /* ponto da caixa b mais próximo de (px,pz): dá o ponto de contacto real e,
+   * portanto, o braço da alavanca que roda o carro */
+  function closestOn(b, px, pz) {
+    var dx = px - b.x, dz = pz - b.z;
+    var lx = dx * b.ux + dz * b.uz;
+    var lz = dx * b.vx + dz * b.vz;
+    lx = clamp(lx, -b.hx, b.hx);
+    lz = clamp(lz, -b.hz, b.hz);
+    return {
+      x: b.x + b.ux * lx + b.vx * lz,
+      z: b.z + b.uz * lx + b.vz * lz,
+      lx: lx, lz: lz
+    };
+  }
+
+  /* --------------------------------------------------------------- sistema */
+  function CollisionSystem() {
+    this.statics = new Map();
+    this.buckets = new Map();
+    this.dirty = true;
+    this.dyn = [];
+    this.events = [];
+    this._q = [];
+    this._stamp = 0;
+    this._frame = 0;
+    this._wallHit = -999;
+    this.legacyTraffic = true;
+    this.input = null;
+    this.level = null;
+    this._car = makeBox(0, 0, CFG.hx, CFG.hz, 0, 'player', true);
+    this.kerbX = 1e9;                 // limite de estrada (compatibilidade com o 06)
+    this.onImpact = null;
+    this.stats = {
+      statics: 0, tests: 0, resolved: 0, impacts: 0, substeps: 0,
+      maxPreDepth: 0, maxPreDepthEver: 0, frameMs: 0, lastKind: ''
+    };
+  }
+
+  CollisionSystem.prototype.setStatic = function (key, x, z, hx, hz, ry, type) {
+    var b = makeBox(x, z, hx, hz, ry, type, false);
+    b.key = key;
+    this.statics.set(key, b);
+    this.dirty = true;
+    this.stats.statics = this.statics.size;
+    return b;
+  };
+
+  CollisionSystem.prototype.removeStatic = function (key) {
+    if (this.statics.delete(key)) {
+      this.dirty = true;
+      this.stats.statics = this.statics.size;
+    }
+  };
+
+  CollisionSystem.prototype.clearStatics = function () {
+    this.statics.clear();
+    this.buckets.clear();
+    this.dirty = true;
+    this.stats.statics = 0;
+  };
+
+  CollisionSystem.prototype._rebuild = function () {
+    this.buckets.clear();
+    var c = CFG.cellZ;
+    this.statics.forEach(function (b) {
+      var k0 = Math.floor((b.z - b.ez) / c), k1 = Math.floor((b.z + b.ez) / c);
+      for (var k = k0; k <= k1; k++) {
+        var arr = this.buckets.get(k);
+        if (!arr) { arr = []; this.buckets.set(k, arr); }
+        arr.push(b);
+      }
+    }, this);
+    this.dirty = false;
+  };
+
+  CollisionSystem.prototype._query = function (x, z, r) {
+    if (this.dirty) this._rebuild();
+    var out = this._q;
+    out.length = 0;
+    var c = CFG.cellZ;
+    var k0 = Math.floor((z - r) / c), k1 = Math.floor((z + r) / c);
+    var st = ++this._stamp;
+    for (var k = k0; k <= k1; k++) {
+      var arr = this.buckets.get(k);
+      if (!arr) continue;
+      for (var i = 0; i < arr.length; i++) {
+        var b = arr[i];
+        if (b._s === st) continue;
+        b._s = st;
+        if (b.z + b.ez < z - r || b.z - b.ez > z + r) continue;
+        out.push(b);
+      }
+    }
+    return out;
+  };
+
+  CollisionSystem.prototype.setDyn = function (cars) {
+    var d = this.dyn;
+    d.length = 0;
+    if (!cars) return;
+    for (var i = 0; i < cars.length; i++) {
+      var c = cars[i];
+      var b = makeBox(c.x, c.z, CFG.trafficHX, CFG.trafficHZ, 0, 'traffic', true);
+      b.vx0 = 0;
+      b.vz0 = c.oncoming ? c.v : -c.v;
+      b.ref = c;
+      d.push(b);
+    }
+  };
+
+  /* contacto mais profundo entre o carro e o mundo (estáticos + trânsito + limite) */
+  CollisionSystem.prototype._deepest = function (car, st, reach, t) {
+    var deepest = null, i, r, b;
+    var cand = this._query(st.x, st.z, reach);
+    for (i = 0; i < cand.length; i++) {
+      b = cand[i];
+      r = sat(car, b, b.x, b.z);
+      if (!r) continue;
+      this.stats.tests++;
+      if (r.depth <= CFG.slop) continue;
+      if (!deepest || r.depth > deepest.depth) {
+        deepest = { b: b, depth: r.depth, nx: r.nx, nz: r.nz, bx: b.x, bz: b.z, wall: false };
+      }
+    }
+    var dn = this.dyn;
+    for (i = 0; i < dn.length; i++) {
+      b = dn[i];
+      var bx = b.x + b.vx0 * t, bz = b.z + b.vz0 * t;
+      if (Math.abs(bz - st.z) > reach + b.ez) continue;
+      r = sat(car, b, bx, bz);
+      if (!r) continue;
+      this.stats.tests++;
+      if (r.depth <= CFG.slop) continue;
+      if (!deepest || r.depth > deepest.depth) {
+        deepest = { b: b, depth: r.depth, nx: r.nx, nz: r.nz, bx: bx, bz: bz, wall: false };
+      }
+    }
+    // limite de estrada (o build 06 ainda tem a parede invisível em |x| > 11.8)
+    if (this.kerbX < 1e8) {
+      var over = Math.abs(st.x) - this.kerbX;
+      if (over > CFG.slop && (!deepest || over > deepest.depth)) {
+        deepest = {
+          b: null, depth: over, nx: st.x < 0 ? -1 : 1, nz: 0,
+          bx: st.x, bz: st.z, wall: true
+        };
+      }
+    }
+    return deepest;
+  };
+
+  /* resolve a pose de st num instante (impulsos incluídos); devolve a velocidade */
+  CollisionSystem.prototype._solve = function (st, dt, emitEvents) {
+    var hx = CFG.hx, hz = CFG.hz;
+    var car = this._car;
+    var m = CFG.mass;
+    var I = m * (4 * hx * hx + 4 * hz * hz) / 12;
+    var reach = Math.sqrt(hx * hx + hz * hz) + 1.6;
+
+    var fx = Math.sin(st.heading), fz = -Math.cos(st.heading);
+    var vx = fx * st.speed + st.slipX;
+    var vz = fz * st.speed + st.slipZ;
+
+    var travel = Math.sqrt(vx * vx + vz * vz) * dt;
+    var steps = clamp(Math.ceil(travel / CFG.maxSub), 1, CFG.maxSteps);
+    var h = dt / steps;
+    var t = 0;
+    this.stats.substeps = steps;
+
+    for (var s = 0; s < steps; s++) {
+      st.x += vx * h;
+      st.z += vz * h;
+      t += h;
+
+      for (var it = 0; it < CFG.iterations; it++) {
+        car.x = st.x; car.z = st.z; car.hx = hx; car.hz = hz;
+        var a = axesOf(st.heading);
+        car.ux = a.ux; car.uz = a.uz; car.vx = a.vx; car.vz = a.vz;
+
+        var hit = this._deepest(car, st, reach, t);
+        if (!hit) break;
+
+        // profundidade antes de corrigir: é isto que mede "atravessou ou não"
+        if (hit.depth > this.stats.maxPreDepth) this.stats.maxPreDepth = hit.depth;
+        if (hit.depth > 0.3) {
+          this.stats.big = {
+            d: hit.depth, t: hit.wall ? 'kerb' : hit.b.type, x: st.x, z: st.z,
+            nx: hit.nx, nz: hit.nz, kerbX: this.kerbX, it: it, steps: steps, s: s
+          };
+        }
+
+        var nx = hit.nx, nz = hit.nz;
+        var pen = hit.depth - CFG.slop;
+
+        // 1) separação posicional exacta (sem bias => sem tremelique)
+        st.x -= nx * pen;
+        st.z -= nz * pen;
+
+        // 2) impulso normal + atrito de Coulomb
+        var bvx = hit.b && hit.b.dyn ? hit.b.vx0 : 0;
+        var bvz = hit.b && hit.b.dyn ? hit.b.vz0 : 0;
+        var rvx = vx - bvx, rvz = vz - bvz;
+        var vn = rvx * nx + rvz * nz;         // > 0 => a aproximar-se
+
+        if (vn > 0) {
+          var e = (hit.b && hit.b.dyn) ? CFG.eCar : CFG.eStatic;
+          var invA = 1 / m;
+          var invB = (hit.b && hit.b.dyn) ? 1 / CFG.massTraffic : 0;
+          var jn = (1 + e) * vn / (invA + invB);
+
+          vx -= nx * jn * invA;
+          vz -= nz * jn * invA;
+          if (invB) { hit.b.vx0 += nx * jn * invB; hit.b.vz0 += nz * jn * invB; }
+
+          var tx = -nz, tz = nx;
+          var vt = rvx * tx + rvz * tz;
+          var jt = -vt / (invA + invB);
+          var maxJt = ((hit.b && hit.b.dyn) ? CFG.mu : CFG.muStatic) * jn;
+          jt = clamp(jt, -maxJt, maxJt);
+          vx += tx * jt * invA;
+          vz += tz * jt * invA;
+          if (invB) { hit.b.vx0 -= tx * jt * invB; hit.b.vz0 -= tz * jt * invB; }
+
+          // 3) momento angular: pancada fora do centro roda o carro
+          var cp = closestOn(car, hit.bx, hit.bz);
+          var rx = cp.x - st.x, rz = cp.z - st.z;
+          var Fx = -nx * jn, Fz = -nz * jn;
+          var tau = rz * Fx - rx * Fz;
+          st.spin = clamp((st.spin || 0) + (tau / I) * CFG.angScale, -CFG.maxSpin, CFG.maxSpin);
+
+          this.stats.resolved++;
+
+          // 4) o trânsito também sente a pancada (nunca teleporta)
+          if (hit.b && hit.b.dyn && hit.b.ref) {
+            var c = hit.b.ref;
+            var push = Math.min(0.55, (jn / CFG.massTraffic) * 0.045);
+            if (Math.abs(nz) > Math.abs(nx)) {
+              c.z += nz * push;
+              c.v = Math.max(0, c.v * 0.35);
+            } else {
+              c.x += nx * push;
+            }
+            hit.b.x = c.x; hit.b.z = c.z;
+          }
+
+          // 5) evento
+          var lastHit = hit.b ? hit.b._lastHit : this._wallHit;
+          if (vn > CFG.minImpact && this._frame - lastHit > 4) {
+            if (hit.b) hit.b._lastHit = this._frame; else this._wallHit = this._frame;
+            this.stats.impacts++;
+            this.stats.lastKind = hit.wall ? 'wall' : (hit.b.dyn ? 'traffic' : hit.b.type);
+            var ev = {
+              kind: hit.wall ? 'wall' : (hit.b.dyn ? 'traffic' : 'wall'),
+              type: hit.wall ? 'kerb' : hit.b.type,
+              x: cp.x, z: cp.z,
+              normalX: nx, normalZ: nz,
+              impact: vn,
+              impulse: jn,
+              lx: cp.lx, lz: cp.lz,
+              speed: Math.sqrt(vx * vx + vz * vz),
+              otherX: hit.b && hit.b.dyn ? hit.b.ref.x : undefined,
+              otherZ: hit.b && hit.b.dyn ? hit.b.ref.z : undefined,
+              oncoming: hit.b && hit.b.dyn ? !!hit.b.ref.oncoming : undefined
+            };
+            if (emitEvents) {
+              this.events.push(ev);
+              if (this.onImpact) {
+                try { this.onImpact(ev); } catch (err) { /* nunca parte o loop */ }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // escape de esmagamento: se o carro ficou entalado entre dois sólidos
+    // (por exemplo entre um carro estacionado e o rail), empurra-o para o
+    // centro da estrada até deixar de haver sobreposição.
+    for (var g = 0; g < 8; g++) {
+      car.x = st.x; car.z = st.z; car.hx = hx; car.hz = hz;
+      var ag = axesOf(st.heading);
+      car.ux = ag.ux; car.uz = ag.uz; car.vx = ag.vx; car.vz = ag.vz;
+      var stuck = this._deepest(car, st, reach, t);
+      if (!stuck || stuck.depth <= CFG.slop * 2) break;
+      st.x -= (st.x < 0 ? -1 : 1) * Math.min(0.35, stuck.depth);
+      this.stats.escapes = (this.stats.escapes || 0) + 1;
+    }
+
+    return { x: vx, z: vz };
+  };
+
+  CollisionSystem.prototype._applyVel = function (st, v) {
+    var fx = Math.sin(st.heading), fz = -Math.cos(st.heading);
+    var sp = v.x * fx + v.z * fz;
+    if (sp < -0.5) sp = -0.5;
+    st.speed = sp;
+    st.slipX = v.x - fx * sp;
+    st.slipZ = v.z - fz * sp;
+  };
+
+  /* passo do jogador:
+   *   a) aplica a rotação residual de um impacto
+   *   b) corrige a pose actual (se algo já estiver a sobrepor-se)
+   *   c) prevê o passo seguinte e responde em velocidade -> o carro encosta
+   *      ao obstáculo em vez de entrar nele (sem atravessar, sem teleport) */
+  CollisionSystem.prototype.step = function (st, dt) {
+    this._frame++;
+    this.events.length = 0;
+
+    if (st.spin) {
+      st.heading += st.spin * dt;
+      st.spin *= Math.exp(-CFG.spinDamp * dt);
+      if (Math.abs(st.spin) < 0.02) st.spin = 0;
+    }
+
+    // b) pose actual
+    var v = this._solve(st, 0.0001, true);
+    this._applyVel(st, v);
+
+    // c) previsão do próximo frame, com o mesmo modelo do loop (acelerador,
+    //    travão, arrasto e direcção). Assim o carro encosta ao obstáculo em vez
+    //    de entrar nele: a render nunca mostra sobreposição.
+    var sp = st.speed, hd = st.heading;
+    var inp = this.input, lv = this.level || { maxSpeed: 60, grip: 1 };
+    if (inp && lv) {
+      var maxS = lv.maxSpeed || 60;
+      if (inp.gas) sp += (15.5 + 9 * (1 - sp / maxS)) * dt;
+      if (inp.brake) sp -= 30 * dt;
+      if (inp.hand) sp -= 16 * dt;
+      sp -= (1.4 + sp * 0.022) * dt;
+      sp = clamp(sp, 0, maxS);
+      var yaw = inp.steer * 2.05 * clamp(sp / 11, 0, 1) * (1 - 0.32 * sp / maxS) *
+        (inp.hand ? 1.35 : 1) * (lv.grip || 1);
+      hd += yaw * dt;
+    }
+    var probe = {
+      x: st.x, z: st.z, heading: hd,
+      speed: sp, slipX: st.slipX, slipZ: st.slipZ, spin: 0
+    };
+    var v2 = this._solve(probe, dt, true);
+    this._applyVel(st, v2);
+
+    // limite de estrada rígido: garante que o centro nunca passa do kerb,
+    // mesmo depois de um empurrão lateral forte do trânsito
+    if (this.kerbX < 1e8) {
+      if (st.x > this.kerbX) st.x = this.kerbX;
+      else if (st.x < -this.kerbX) st.x = -this.kerbX;
+    }
+    if (probe.spin) st.spin = clamp((st.spin || 0) + probe.spin, -CFG.maxSpin, CFG.maxSpin);
+
+    // d) compatibilidade: o build 06 ainda teleporta o trânsito 14 m quando
+    //    |dz| < 3.4 e |dx| < 1.85. Mantemos o carro fora dessa caixa para o
+    //    teleport nunca disparar (quando o 06 for limpo, isto fica inerte).
+    var cars = this.dyn;
+    if (!this.legacyTraffic) return this.events;
+    for (var i = 0; i < cars.length; i++) {
+      var c = cars[i].ref;
+      if (!c) continue;
+      var dz = c.z - st.z, dx = c.x - st.x;
+      if (Math.abs(dx) >= 1.88 || Math.abs(dz) >= 3.45) continue;
+      var dir = dz >= 0 ? 1 : -1;
+      c.z = st.z + dir * 3.5;
+      if (Math.abs(dx) < 1.88) {
+        var sx = dx >= 0 ? 1 : -1;
+        c.x = st.x + sx * 1.9;
+      }
+      cars[i].z = c.z;
+    }
+
+    return this.events;
+  };
+
+  /* trânsito sólido: contra estáticos e entre si (nunca teleporta) */
+  CollisionSystem.prototype.settleTraffic = function (cars, dt) {
+    if (!cars || !cars.length) return;
+    var i, k, b, r;
+
+    for (i = 0; i < cars.length; i++) {
+      var c = cars[i];
+      if (c.yaw) c.yaw *= Math.exp(-2.2 * dt);
+      var a = makeBox(c.x, c.z, CFG.trafficHX, CFG.trafficHZ, 0, 'traffic', true);
+      var cand = this._query(a.x, a.z, 3.4);
+      for (k = 0; k < cand.length; k++) {
+        b = cand[k];
+        r = sat(a, b, b.x, b.z);
+        if (!r || r.depth <= CFG.slop) continue;
+        if (Math.abs(r.nx) > 0.35) {
+          var push = -(r.depth + CFG.slop) * (r.nx > 0 ? 1 : -1);
+          push = clamp(push, -0.35, 0.35);
+          a.x += push; c.x += push;
+        } else {
+          a.z += -(r.depth + CFG.slop) * (r.nz > 0 ? 1 : -1);
+          c.z = a.z;
+        }
+        this.stats.resolved++;
+      }
+    }
+
+    for (i = 0; i < cars.length; i++) {
+      var c1 = cars[i];
+      for (var j = i + 1; j < cars.length; j++) {
+        var c2 = cars[j];
+        if (Math.abs(c1.z - c2.z) > CFG.trafficHZ * 2) continue;
+        if (Math.abs(c1.x - c2.x) > CFG.trafficHX * 2) continue;
+        var ox = CFG.trafficHX * 2 - Math.abs(c1.x - c2.x);
+        var oz = CFG.trafficHZ * 2 - Math.abs(c1.z - c2.z);
+        if (ox <= 0 || oz <= 0) continue;
+        if (oz < ox) {
+          var dz = (c1.z < c2.z ? -1 : 1) * (oz - CFG.slop) * 0.5;
+          c1.z += dz; c2.z -= dz;
+          var v1 = c1.v || 0, v2 = c2.v || 0;
+          c1.v = v1 * 0.62 + v2 * 0.30;
+          c2.v = v2 * 0.72 + v1 * 0.26;
+        } else {
+          var dx = (c1.x < c2.x ? -1 : 1) * (ox - CFG.slop) * 0.5;
+          c1.x += dx; c2.x -= dx;
+        }
+      }
+    }
+  };
+
+  /* ================================================================ ligação */
+  var sys = null;
+  var UR = null;
+  var syncedOnce = false;
+  var syncT = 0;
+  var legacyWall = true;
+  var legacyTraffic = true;
+  var roadHalf = 14;
+  var meshes = null;
+
+  function meshOf(name) {
+    if (!UR || !UR.city || !UR.city.M) return null;
+    var m = UR.city.M[name];
+    if (!m || !m.instanceMatrix || !m.instanceMatrix.array) return null;
+    return m;
+  }
+
+  function scaleOf(arr, o) {
+    var sx = Math.sqrt(arr[o] * arr[o] + arr[o + 1] * arr[o + 1] + arr[o + 2] * arr[o + 2]);
+    var sy = Math.sqrt(arr[o + 4] * arr[o + 4] + arr[o + 5] * arr[o + 5] + arr[o + 6] * arr[o + 6]);
+    var sz = Math.sqrt(arr[o + 8] * arr[o + 8] + arr[o + 9] * arr[o + 9] + arr[o + 10] * arr[o + 10]);
+    return { sx: sx, sy: sy, sz: sz };
+  }
+
+  /* lê os InstancedMesh da cidade e constrói/actualiza os OBB estáticos.
+   * Nada disto precisa de mexer no 04: os dados já lá estão nas matrizes. */
+  function syncStatics(force) {
+    if (!UR || !UR.city || !UR.city.M) return;
+    var changed = 0;
+    var defs = [
+      { name: 'building', type: 'building', hx: 0.5, hz: 0.5 },
+      { name: 'pole', type: 'pole', hx: 0.13, hz: 0.13 },
+      { name: 'parked', type: 'parked', hx: 0.90, hz: 2.10 },
+      { name: 'rail', type: 'rail', hx: 0.225, hz: 20.0 }
+    ];
+    for (var d = 0; d < defs.length; d++) {
+      var def = defs[d];
+      var mesh = meshOf(def.name);
+      if (!mesh) continue;
+      var arr = mesh.instanceMatrix.array;
+      var n = mesh.count;
+      for (var i = 0; i < n; i++) {
+        var o = i * 16;
+        var x = arr[o + 12], z = arr[o + 14];
+        var sc = scaleOf(arr, o);
+        var hx = def.hx * sc.sx, hz = def.hz * sc.sz;
+        if (hx < 0.02 || hz < 0.02) continue;
+        if (def.name === 'pole') { hx = 0.15; hz = 0.15; }
+        var key = def.name + ':' + i;
+        var old = sys.statics.get(key);
+        if (old && Math.abs(old.x - x) < 0.001 && Math.abs(old.z - z) < 0.001 &&
+          Math.abs(old.hx - hx) < 0.001 && Math.abs(old.hz - hz) < 0.001) continue;
+        sys.setStatic(key, x, z, hx, hz, 0, def.type);
+        changed++;
+        if (def.name === 'rail' && roadHalf === 14) roadHalf = Math.round(Math.abs(x) - 0.35);
+      }
+    }
+    if (changed || force) {
+      sys.kerbX = legacyWall ? (roadHalf - 2.26) : 1e9;
+    }
+    syncedOnce = true;
+  }
+
+  /* O build 06 ainda tem dois blocos antigos que colidem com este módulo:
+   *   - a parede invisível em |x| > ROAD_HALF - 2.2
+   *   - o teleport de 14 m do trânsito
+   * Detectamos se ainda lá estão lendo o próprio script da página. Quando o
+   * integrador os remover, o módulo passa a usar os rails e os prédios reais. */
+  function detectLegacy() {
+    try {
+      var s = document.querySelector('script[type="module"]');
+      var txt = s && s.textContent ? s.textContent : '';
+      legacyWall = txt.indexOf('const wall = ROAD_HALF - 2.2') >= 0;
+      legacyTraffic = txt.indexOf('c.z += c.oncoming ? 14 : -14') >= 0;
+    } catch (e) { legacyWall = true; legacyTraffic = true; }
+  }
+
+  function tick(dt) {
+    if (!sys) return;
+    var st = UR.state;
+    var q = UR.q || { tier: 2 };
+    var t0 = (performance && performance.now) ? performance.now() : 0;
+
+    syncT++;
+    // sincronizar todos os frames: as matrizes dos InstancedMesh mudam quando um
+    // tile recicla, e uma cache atrasada deixaria passar um obstáculo novo.
+    syncStatics(false);
+
+    if (!st.running) { sys.stats.frameMs = 0; return; }
+
+    sys.setDyn(UR.city && UR.city.cars ? UR.city.cars : null);
+    sys.input = UR.input || null;
+    sys.level = UR.level || null;
+
+    sys.stats.maxPreDepth = 0;
+
+    var evs = sys.step(st, dt);
+
+    // o trânsito só se resolve nos tiers com folga (é cosmético em tier 0)
+    if (q.tier >= 1) sys.settleTraffic(UR.city.cars, dt);
+
+    // efeitos que já existiam no jogo: tremor, flash e contador de batidas
+    for (var i = 0; i < evs.length; i++) {
+      var ev = evs[i];
+      st.hits = (st.hits || 0) + 1;
+      st.hitFlash = 1;
+      st.shake = Math.min(0.9, Math.max(st.shake || 0, 0.18 + ev.impact * 0.028));
+      if (UR.emit) UR.emit('collision', ev);
+    }
+
+    if (sys.stats.maxPreDepth > sys.stats.maxPreDepthEver) {
+      sys.stats.maxPreDepthEver = sys.stats.maxPreDepth;
+    }
+    if (t0) sys.stats.frameMs = (performance.now() - t0);
+  }
+
+  function boot() {
+    sys = new CollisionSystem();
+    detectLegacy();
+    UR = window.UnityRace;
+
+    sys.onImpact = null;
+    sys.legacyTraffic = legacyTraffic;
+
+    UR.on('frame', function (p) { tick(p && p.dt ? p.dt : 0.016); });
+    UR.on('level', function () {
+      sys.clearStatics();
+      syncedOnce = false;
+      roadHalf = 14;
+      sys.stats.maxPreDepthEver = 0;
+      syncStatics(true);
+    });
+
+    syncStatics(true);
+
+    // superfície de debug para o integrador e para os testes
+    UR.collision = {
+      version: VERSION,
+      stats: sys.stats,
+      config: CFG,
+      get system() { return sys; },
+      resync: function () { syncStatics(true); },
+      setKerb: function (x) { sys.kerbX = (x == null) ? 1e9 : x; },
+      setLegacyWall: function (on) { legacyWall = !!on; sys.kerbX = legacyWall ? (roadHalf - 2.26) : 1e9; },
+      setLegacyTraffic: function (on) { legacyTraffic = !!on; sys.legacyTraffic = !!on; },
+      get legacyWall() { return legacyWall; },
+      get legacyTraffic() { return legacyTraffic; },
+      get roadHalf() { return roadHalf; },
+      probe: function () {
+        var st = UR.state;
+        var car = makeBox(st.x, st.z, CFG.hx, CFG.hz, st.heading, 'player', true);
+        var worst = 0;
+        var cand = sys._query(st.x, st.z, 6);
+        for (var i = 0; i < cand.length; i++) {
+          var r = sat(car, cand[i], cand[i].x, cand[i].z);
+          if (r && r.depth > worst) worst = r.depth;
+        }
+        return worst;
+      }
+    };
+  }
+
+  var tries = 0;
+  (function wait() {
+    if (window.UnityRace && window.UnityRace.state && window.UnityRace.city) { boot(); return; }
+    if (++tries > 800) return;
+    setTimeout(wait, 25);
+  })();
+})();
+
+
+/* ============================================================================
+   UNITY RACE · 11_damage.js — DANO GEOMÉTRICO REAL (sem PNG/decalque)
+   ----------------------------------------------------------------------------
+   Módulo especialista. Corre depois do núcleo (usa window.UnityRace).
+   Não toca em 01-06, não importa nada, não mexe no render loop.
+
+   O QUE FAZ
+   · amassa a chapa: deforma os vértices da carroçaria na zona do impacto,
+     proporcional à força, com dobra de metal e pintura escurecida no vinco;
+   · arranca peças: espelhos, para-choques, grelha, capô, aileron, faróis;
+     as peças voam com física própria, quicam no chão e ficam para trás;
+   · faíscas, fumo e estilhaços no impacto; fumo contínuo quando está muito
+     batido; vidro estala em impactos fortes na zona do habitáculo;
+   · o dano conduz pior: perda de potência, direção a puxar para o lado
+     batido, menos aderência e rodas empenadas;
+   · barra de DANO no HUD (criada pelo próprio módulo).
+
+   API
+   UnityRace.damage = {
+     health (0..1), power (0..1), grip (0..1), steerPull (rad/s),
+     zones {front,rear,left,right} (0..1), parts (nº de peças arrancadas),
+     reset(), hit({x,z,impact,normalX,kind}) , selfApply
+   }
+   Por omissão selfApply = true: o módulo aplica sozinho os efeitos na
+   condução (via evento 'frame'). Se o integrador quiser aplicá-los ele
+   próprio, basta pôr UnityRace.damage.selfApply = false e ler os valores.
+   ========================================================================== */
+(function () {
+  'use strict';
+
+  var R = window.UnityRace;
+  if (!R) { console.warn('[damage] UnityRace ainda não existe; à espera…'); }
+  if (R) boot(R); else waitFor(boot, 0);
+
+  function waitFor(fn, n) {
+    if (window.UnityRace) return fn(window.UnityRace);
+    if (n > 600) return console.warn('[damage] desisti à espera de UnityRace');
+    requestAnimationFrame(function () { waitFor(fn, n + 1); });
+  }
+
+  function boot(R) {
+    var THREE = R.THREE;
+    var scene = R.scene, state = R.state, q = R.q, city = R.city;
+    var car = R.car;
+    if (!THREE || !scene || !car || !car.group) return console.warn('[damage] falta carro/cena');
+
+    var V3 = THREE.Vector3;
+    var clamp = function (v, a, b) { return v < a ? a : (v > b ? b : v); };
+    var rnd = function (a, b) { return a + Math.random() * (b - a); };
+    var fract = function (x) { return x - Math.floor(x); };
+    var hash = function (i, s) { return fract(Math.sin(i * 127.1 + s * 311.7) * 43758.5453); };
+    var tier = function () { return (q && typeof q.tier === 'number') ? q.tier : 2; };
+
+    /* ---------------------------------------------------------------- carro */
+    var group = car.group;
+
+    var carDmg = car.damage || null;
+    var shells = [];
+    group.traverse(function (o) {
+      if (o.isMesh && o.geometry && o.geometry.type === 'ExtrudeGeometry') shells.push(o);
+    });
+    shells.sort(function (a, b) { return b.geometry.attributes.position.count - a.geometry.attributes.position.count; });
+    var body = (carDmg && carDmg.shell) || shells[0] || null;
+    var glass = (carDmg && carDmg.glass) || shells[1] || null;
+    if (!body) return console.warn('[damage] carroçaria não encontrada');
+
+    var geo = body.geometry;
+    var posA = geo.attributes.position;
+    var norA = geo.attributes.normal;
+    var N = posA.count;
+    var origPos = new Float32Array(posA.array);
+    var origNor = norA ? new Float32Array(norA.array) : null;
+
+    // pintura: cópia própria com vertexColors para escurecer a chapa amassada
+    var paintMat = body.material;          // pintura original (capô usa esta)
+    var bodyMat = body.material.clone();
+    bodyMat.vertexColors = true;
+    body.material = bodyMat;
+    var colArr = new Float32Array(N * 3);
+    for (var ci = 0; ci < colArr.length; ci++) colArr[ci] = 1;
+    var colA = new THREE.BufferAttribute(colArr, 3);
+    geo.setAttribute('color', colA);
+
+    // vértices soldados (a geometria extrudida é não-indexada: duplicados na
+    // mesma posição têm de receber o mesmo deslocamento, senão abre fendas)
+    var weld = new Int32Array(N);
+    var bucketCount = 0;
+    (function () {
+      var map = new Map();
+      for (var i = 0; i < N; i++) {
+        var k = Math.round(origPos[i * 3] * 1e4) + ',' + Math.round(origPos[i * 3 + 1] * 1e4) + ',' + Math.round(origPos[i * 3 + 2] * 1e4);
+        var b = map.get(k);
+        if (b === undefined) { b = bucketCount++; map.set(k, b); }
+        weld[i] = b;
+      }
+    })();
+
+    // normais: média por posição soldada, mas separada em grupos por ângulo
+    // (arestas vivas do carro ficam vivas, curvas ficam lisas)
+    var buckets = new Array(bucketCount);
+    for (var bi = 0; bi < N; bi++) { var bb = weld[bi]; (buckets[bb] || (buckets[bb] = [])).push(bi); }
+
+    function recomputeNormals() {
+      if (!norA) return;
+      var p = posA.array, n = norA.array;
+      var fn = new Float32Array(N * 3);
+      for (var t = 0; t < N; t += 3) {
+        var ax = p[t * 3], ay = p[t * 3 + 1], az = p[t * 3 + 2];
+        var bx = p[t * 3 + 3], by = p[t * 3 + 4], bz = p[t * 3 + 5];
+        var cx = p[t * 3 + 6], cy = p[t * 3 + 7], cz = p[t * 3 + 8];
+        var ux = bx - ax, uy = by - ay, uz = bz - az;
+        var vx = cx - ax, vy = cy - ay, vz = cz - az;
+        var nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+        var l = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+        nx /= l; ny /= l; nz /= l;
+        for (var k = 0; k < 3; k++) { var ii = (t + k) * 3; fn[ii] = nx; fn[ii + 1] = ny; fn[ii + 2] = nz; }
+      }
+      var LIM = 0.78; // ~38°
+      for (var b = 0; b < buckets.length; b++) {
+        var idxs = buckets[b];
+        if (!idxs) continue;
+        var cl = [];
+        for (var a = 0; a < idxs.length; a++) {
+          var vi = idxs[a] * 3;
+          var fx = fn[vi], fy = fn[vi + 1], fz = fn[vi + 2];
+          var best = -1, bestD = LIM;
+          for (var c = 0; c < cl.length; c++) {
+            var g = cl[c];
+            var gl = Math.sqrt(g[0] * g[0] + g[1] * g[1] + g[2] * g[2]) || 1;
+            var d = (fx * g[0] + fy * g[1] + fz * g[2]) / gl;
+            if (d > bestD) { bestD = d; best = c; }
+          }
+          if (best < 0) cl.push([fx, fy, fz]);
+          else { var q2 = cl[best]; q2[0] += fx; q2[1] += fy; q2[2] += fz; }
+        }
+        for (var a2 = 0; a2 < idxs.length; a2++) {
+          var vi2 = idxs[a2] * 3;
+          var fx2 = fn[vi2], fy2 = fn[vi2 + 1], fz2 = fn[vi2 + 2];
+          var pick = cl[0], pickD = -2;
+          for (var c2 = 0; c2 < cl.length; c2++) {
+            var g2 = cl[c2];
+            var gl2 = Math.sqrt(g2[0] * g2[0] + g2[1] * g2[1] + g2[2] * g2[2]) || 1;
+            var d2 = (fx2 * g2[0] + fy2 * g2[1] + fz2 * g2[2]) / gl2;
+            if (d2 > pickD) { pickD = d2; pick = g2; }
+          }
+          var pl = Math.sqrt(pick[0] * pick[0] + pick[1] * pick[1] + pick[2] * pick[2]) || 1;
+          var o = idxs[a2] * 3;
+          n[o] = pick[0] / pl; n[o + 1] = pick[1] / pl; n[o + 2] = pick[2] / pl;
+        }
+      }
+      norA.needsUpdate = true;
+    }
+
+    /* ------------------------------------------------------------- amolgadelas */
+    var MAX_DENTS = 30;
+    var dents = [];   // {x,y,z, dx,dy,dz, r, amp, seed}
+    var dentSeed = 0;
+
+    function rebuild() {
+      var p = posA.array, c = colA.array;
+      p.set(origPos);
+      for (var i = 0; i < c.length; i++) c[i] = 1;
+      for (var d = 0; d < dents.length; d++) stamp(dents[d]);
+      posA.needsUpdate = true;
+      colA.needsUpdate = true;
+      geo.computeBoundingSphere();
+      recomputeNormals();
+    }
+
+    // carimba uma amolgadela: empurra a chapa na direção do impacto, com dobra
+    // no rebordo e vinco escuro no centro
+    function stamp(dn) {
+      var p = posA.array, c = colA.array, nrm = origNor;
+      var R2 = dn.r * dn.r;
+      for (var i = 0; i < N; i++) {
+        var i3 = i * 3;
+        var ox = origPos[i3], oy = origPos[i3 + 1], oz = origPos[i3 + 2];
+        var dx = ox - dn.x, dy = (oy - dn.y) * 1.75, dz = oz - dn.z;
+        var dist2 = dx * dx + dy * dy + dz * dz;
+        if (dist2 > R2) continue;
+        // só a chapa virada para o lado do embate
+        if (nrm) {
+          var nd = nrm[i3] * dn.dx + nrm[i3 + 1] * dn.dy + nrm[i3 + 2] * dn.dz;
+          if (nd > 0.35) continue;
+        }
+        var t = 1 - Math.sqrt(dist2) / dn.r;          // 0 no rebordo, 1 no centro
+        var w = t * t * (3 - 2 * t);                    // smoothstep
+        var jitter = (hash(i, dn.seed) - 0.5) * 0.35;   // chapa nunca amassa certinho
+        var push = dn.amp * (w + jitter * w * 0.6);
+        var fold = dn.amp * 0.22 * w * (1 - w) * 4;     // lábio levantado à volta
+        p[i3] += dn.dx * (push - fold);
+        p[i3 + 1] += dn.dy * (push - fold);
+        p[i3 + 2] += dn.dz * (push - fold);
+        // vinco: escurece a pintura onde a chapa vergou
+        var scuff = clamp(w * 1.25, 0, 1) * 0.62;
+        var shade = 1 - scuff;
+        if (c[i3] > shade) { c[i3] = shade; c[i3 + 1] = shade; c[i3 + 2] = shade; }
+      }
+    }
+
+    /* ---------------------------------------------------------------- peças */
+    var kids = [];
+    for (var gi = 0; gi < group.children.length; gi++) {
+      var ch = group.children[gi];
+      if (ch.isMesh) kids.push(ch);
+    }
+    var used = [];
+    function take(key, test, hp, label) {
+      var meshes = [];
+      for (var i = 0; i < kids.length; i++) {
+        var m = kids[i];
+        if (used.indexOf(m) >= 0) continue;
+        if (test(m.position)) { meshes.push(m); used.push(m); }
+      }
+      if (!meshes.length) return null;
+      var anchor = new V3();
+      for (var j = 0; j < meshes.length; j++) anchor.add(meshes[j].position);
+      anchor.multiplyScalar(1 / meshes.length);
+      var p = { key: key, label: label || key, meshes: meshes, anchor: anchor, hp: hp, dmg: 0, gone: false, home: [] };
+      for (var k = 0; k < meshes.length; k++) {
+        p.home.push({ mesh: meshes[k], pos: meshes[k].position.clone(), quat: meshes[k].quaternion.clone(), visible: meshes[k].visible });
+      }
+      return p;
+    }
+
+    var parts = [];
+    function add(p) { if (p) parts.push(p); }
+
+    // lista publicada pelo núcleo (UnityRace.car.damage.parts): [{name, mesh, home}]
+    if (carDmg && carDmg.parts && carDmg.parts.length) {
+      var hpByName = { mirror: 0.30, splitter: 0.55, diffuser: 0.55, wing: 0.60, grille: 0.45, hood: 0.55 };
+      var labelByName = { mirror: 'espelho', splitter: 'para-choques', diffuser: 'difusor', wing: 'aileron', grille: 'grelha', hood: 'capô' };
+      var seenName = {};
+      for (var cpi = 0; cpi < carDmg.parts.length; cpi++) {
+        var cp = carDmg.parts[cpi];
+        if (!cp || !cp.mesh) continue;
+        var nm = cp.name || 'part';
+        seenName[nm] = (seenName[nm] || 0) + 1;
+        var key2 = seenName[nm] > 1 ? nm + seenName[nm] : nm;
+        var hp2 = hpByName[nm] !== undefined ? hpByName[nm] : 0.5;
+        parts.push({
+          key: key2, label: labelByName[nm] || nm, meshes: [cp.mesh],
+          anchor: cp.mesh.position.clone(), hp: hp2, dmg: 0, gone: false,
+          home: [{ mesh: cp.mesh, pos: cp.mesh.position.clone(), quat: cp.mesh.quaternion.clone(), visible: cp.mesh.visible }]
+        });
+      }
+    }
+    // tags opcionais: se o integrador marcar userData.dmg = 'mirrorL' etc, usa isso
+    var tagged = {};
+    for (var ti = 0; ti < kids.length; ti++) {
+      var tg = kids[ti].userData && kids[ti].userData.dmg;
+      if (tg) { (tagged[tg] || (tagged[tg] = [])).push(kids[ti]); used.push(kids[ti]); }
+    }
+    for (var tk in tagged) {
+      var ms = tagged[tk], an = new V3();
+      for (var mi = 0; mi < ms.length; mi++) an.add(ms[mi].position);
+      an.multiplyScalar(1 / ms.length);
+      var hpMap = { mirrorL: 0.3, mirrorR: 0.3, bumperF: 0.55, bumperR: 0.55, grille: 0.45, wing: 0.6, hood: 0.85, headL: 0.55, headR: 0.55, tailL: 0.6, tailR: 0.6 };
+      var tp = { key: tk, label: tk, meshes: ms, anchor: an, hp: hpMap[tk] || 0.5, dmg: 0, gone: false, home: [] };
+      for (var mj = 0; mj < ms.length; mj++) tp.home.push({ mesh: ms[mj], pos: ms[mj].position.clone(), quat: ms[mj].quaternion.clone(), visible: ms[mj].visible });
+      parts.push(tp);
+    }
+    if (!parts.length) {
+    if (!tagged.mirrorL) add(take('mirrorL', function (p) { return p.x < -0.88 && p.y > 0.92 && p.y < 1.25 && Math.abs(p.z - 0.62) < 0.35; }, 0.3, 'espelho esquerdo'));
+    if (!tagged.mirrorR) add(take('mirrorR', function (p) { return p.x > 0.88 && p.y > 0.92 && p.y < 1.25 && Math.abs(p.z - 0.62) < 0.35; }, 0.3, 'espelho direito'));
+    if (!tagged.bumperF) add(take('bumperF', function (p) { return p.z > 1.9 && p.y < 0.5; }, 0.55, 'para-choques'));
+    if (!tagged.grille) add(take('grille', function (p) { return p.z > 2.2 && p.y >= 0.5 && p.y < 0.68; }, 0.45, 'grelha'));
+    if (!tagged.bumperR) add(take('bumperR', function (p) { return p.z < -1.95 && p.y < 0.55; }, 0.55, 'difusor'));
+    if (!tagged.wing) add(take('wing', function (p) { return p.z < -1.7 && p.y > 0.9; }, 0.6, 'aileron'));
+    if (!tagged.headL && !tagged.headR) add(take('head', function (p) { return p.z > 2.15 && p.y > 0.7 && p.y < 0.9; }, 0.55, 'faróis'));
+    if (!tagged.tailL && !tagged.tailR) add(take('tail', function (p) { return p.z < -2.2 && p.y > 0.8 && p.y < 0.95; }, 0.6, 'farolins'));
+
+    }
+
+    // ---- capô: painel próprio por cima da chapa da frente + vão do motor
+    var hood = null, bayPlate = null, battery = null;
+    if (!tagged.hood) {
+      var hoodMesh = new THREE.Mesh(new THREE.BoxGeometry(1.6, 0.05, 0.98), paintMat);
+      hoodMesh.position.set(0, 0.985, 1.44);
+      hoodMesh.rotation.x = 0.205;
+      group.add(hoodMesh);
+      var bayMat = new THREE.MeshStandardMaterial({ color: 0x121517, metalness: 0.5, roughness: 0.85 });
+      bayPlate = new THREE.Mesh(new THREE.BoxGeometry(1.34, 0.02, 0.78), bayMat);
+      bayPlate.position.set(0, 0.918, 1.42); group.add(bayPlate);
+      battery = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.13, 0.2), bayMat);
+      battery.position.set(0.4, 0.955, 1.12); group.add(battery);
+      hood = { key: 'hood', label: 'capô', meshes: [hoodMesh], anchor: hoodMesh.position.clone(), hp: 0.55, dmg: 0, gone: false, home: [] };
+      hood.home.push({ mesh: hoodMesh, pos: hoodMesh.position.clone(), quat: hoodMesh.quaternion.clone(), visible: true });
+      parts.push(hood);
+    }
+
+    /* --------------------------------------------------------------- destroços */
+    var debris = [];
+    var MAX_DEBRIS = 14;
+
+    function detach(part, dirWorld, force) {
+      if (part.gone) return;
+      part.gone = true;
+      for (var i = 0; i < part.meshes.length; i++) {
+        var m = part.meshes[i];
+        var wp = new V3(), wq = new THREE.Quaternion();
+        m.updateWorldMatrix(true, false);
+        m.getWorldPosition(wp); m.getWorldQuaternion(wq);
+        group.remove(m);
+        scene.add(m);
+        m.position.copy(wp); m.quaternion.copy(wq);
+        debris.push({
+          mesh: m, life: 0,
+          v: new V3(dirWorld.x * force * 4 + rnd(-2, 2), rnd(2.5, 6.5) + force * 0.8, dirWorld.z * force * 4 + rnd(-2, 2)),
+          w: new V3(rnd(-7, 7), rnd(-7, 7), rnd(-7, 7)),
+          rest: false
+        });
+      }
+      while (debris.length > MAX_DEBRIS) {
+        var old = debris.shift();
+        if (old.mesh.parent) old.mesh.parent.remove(old.mesh);
+      }
+      sparkBurst(part.anchor.x, part.anchor.y, part.anchor.z, 10, 0.5);
+      if (R.toast && part.key === 'hood') R.toast('CAPÔ FORA', 'o motor está à vista');
+    }
+
+    function updateDebris(dt) {
+      for (var i = debris.length - 1; i >= 0; i--) {
+        var d = debris[i];
+        d.life += dt;
+        if (!d.rest) {
+          d.v.y -= 19 * dt;
+          d.mesh.position.addScaledVector(d.v, dt);
+          d.mesh.rotation.x += d.w.x * dt;
+          d.mesh.rotation.y += d.w.y * dt;
+          d.mesh.rotation.z += d.w.z * dt;
+          if (d.mesh.position.y < 0.12) {
+            d.mesh.position.y = 0.12;
+            if (Math.abs(d.v.y) < 1.6) { d.rest = true; d.v.set(0, 0, 0); d.w.set(0, 0, 0); }
+            else { d.v.y = -d.v.y * 0.32; d.v.x *= 0.62; d.v.z *= 0.62; d.w.multiplyScalar(0.55); }
+          }
+        }
+        // fica para trás (o mundo anda): some quando está longe
+        if (d.life > 9 || Math.abs(d.mesh.position.z - state.z) > 150) {
+          if (d.mesh.parent) d.mesh.parent.remove(d.mesh);
+          debris.splice(i, 1);
+        }
+      }
+    }
+
+    /* ------------------------------------------------------------- partículas */
+    function makeSystem(max, additive) {
+      var pos = new Float32Array(max * 3);
+      var col = new Float32Array(max * 3);
+      var siz = new Float32Array(max);
+      var alp = new Float32Array(max);
+      var g2 = new THREE.BufferGeometry();
+      g2.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g2.setAttribute('aColor', new THREE.BufferAttribute(col, 3));
+      g2.setAttribute('aSize', new THREE.BufferAttribute(siz, 1));
+      g2.setAttribute('aAlpha', new THREE.BufferAttribute(alp, 1));
+      g2.setDrawRange(0, max);
+      var mat = new THREE.ShaderMaterial({
+        transparent: true, depthWrite: false,
+        blending: additive ? THREE.AdditiveBlending : THREE.NormalBlending,
+        vertexShader: 'attribute float aSize; attribute float aAlpha; attribute vec3 aColor;' +
+          'varying float vA; varying vec3 vC;' +
+          'void main(){ vA=aAlpha; vC=aColor; vec4 mv=modelViewMatrix*vec4(position,1.0);' +
+          'gl_PointSize=aSize*(420.0/max(1.0,-mv.z)); gl_Position=projectionMatrix*mv; }',
+        fragmentShader: 'varying float vA; varying vec3 vC;' +
+          'void main(){ vec2 d=gl_PointCoord-vec2(0.5); float r=length(d); if(r>0.5) discard;' +
+          'gl_FragColor=vec4(vC, vA*smoothstep(0.5,0.04,r)); }'
+      });
+      var pts = new THREE.Points(g2, mat);
+      pts.frustumCulled = false;
+      scene.add(pts);
+
+      var P = new Array(max);
+      for (var i = 0; i < max; i++) P[i] = { a: 0 };
+      var cursor = 0;
+
+      function emit(o) {
+        var p = P[cursor];
+        cursor = (cursor + 1) % max;
+        p.a = 1; p.life = 0; p.max = o.life;
+        p.x = o.x; p.y = o.y; p.z = o.z;
+        p.vx = o.vx; p.vy = o.vy; p.vz = o.vz;
+        p.s0 = o.s0; p.s1 = o.s1 === undefined ? o.s0 : o.s1;
+        p.r = o.r; p.g = o.g; p.b = o.b;
+        p.grav = o.grav === undefined ? 1 : o.grav;
+        p.drag = o.drag === undefined ? 1 : o.drag;
+        p.fade = o.fade === undefined ? 1 : o.fade;
+      }
+
+      function update(dt) {
+        for (var i = 0; i < max; i++) {
+          var p = P[i];
+          if (!p.a) { alp[i] = 0; siz[i] = 0; continue; }
+          p.life += dt;
+          if (p.life >= p.max) { p.a = 0; alp[i] = 0; siz[i] = 0; continue; }
+          var k = Math.exp(-p.drag * dt);
+          p.vx *= k; p.vz *= k;
+          p.vy = p.vy * k - 19 * p.grav * dt;
+          p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt;
+          if (p.y < 0.04) { p.y = 0.04; p.vy = Math.abs(p.vy) * 0.25; p.vx *= 0.6; p.vz *= 0.6; }
+          var t = p.life / p.max;
+          var i3 = i * 3;
+          pos[i3] = p.x; pos[i3 + 1] = p.y; pos[i3 + 2] = p.z;
+          col[i3] = p.r; col[i3 + 1] = p.g; col[i3 + 2] = p.b;
+          siz[i] = p.s0 + (p.s1 - p.s0) * t;
+          alp[i] = p.fade * (1 - t) * (t < 0.12 ? t / 0.12 : 1);
+        }
+        g2.attributes.position.needsUpdate = true;
+        g2.attributes.aColor.needsUpdate = true;
+        g2.attributes.aSize.needsUpdate = true;
+        g2.attributes.aAlpha.needsUpdate = true;
+      }
+
+      function clear() { for (var i = 0; i < max; i++) { P[i].a = 0; alp[i] = 0; siz[i] = 0; } }
+
+      return { emit: emit, update: update, clear: clear };
+    }
+
+    var SPARKS_MAX = 240, SMOKE_MAX = 180;
+    var sparks = makeSystem(SPARKS_MAX, true);
+    var smoke = makeSystem(SMOKE_MAX, false);
+    var tmpW = new V3();
+
+    // explosão de faíscas a partir de um ponto LOCAL do carro
+    function sparkBurst(lx, ly, lz, n, power) {
+      if (tier() < 1) n = Math.round(n * 0.5);
+      l2w(tmpW.set(lx, ly, lz));
+      for (var i = 0; i < n; i++) {
+        var a = Math.random() * Math.PI * 2, s = rnd(2, 9) * (0.5 + power);
+        sparks.emit({
+          x: tmpW.x + rnd(-0.12, 0.12), y: tmpW.y + rnd(-0.12, 0.12), z: tmpW.z + rnd(-0.12, 0.12),
+          vx: Math.cos(a) * s, vy: rnd(1, 7) * (0.4 + power), vz: Math.sin(a) * s,
+          life: rnd(0.25, 0.7), s0: rnd(0.16, 0.4), s1: 0.03,
+          r: 1, g: rnd(0.65, 0.95), b: rnd(0.2, 0.55), grav: 1, drag: 1.6
+        });
+      }
+    }
+
+    function smokePuff(lx, ly, lz, n, dark) {
+      if (tier() < 1) n = Math.round(n * 0.4);
+      l2w(tmpW.set(lx, ly, lz));
+      for (var i = 0; i < n; i++) {
+        var v = rnd(0.4, 1.6);
+        smoke.emit({
+          x: tmpW.x + rnd(-0.2, 0.2), y: tmpW.y + rnd(-0.1, 0.2), z: tmpW.z + rnd(-0.2, 0.2),
+          vx: rnd(-v, v), vy: rnd(0.6, 2.0), vz: rnd(-v, v),
+          life: rnd(1.2, 2.8), s0: rnd(0.5, 0.9), s1: rnd(2.2, 4.2),
+          r: dark ? 0.10 : 0.62, g: dark ? 0.10 : 0.64, b: dark ? 0.11 : 0.68,
+          grav: -0.12, drag: 0.9, fade: dark ? 0.55 : 0.30
+        });
+      }
+    }
+
+    // estilhaços de vidro
+    function glassBurst(lx, ly, lz) {
+      l2w(tmpW.set(lx, ly, lz));
+      for (var i = 0; i < 18; i++) {
+        var a = Math.random() * Math.PI * 2, s = rnd(1.5, 6);
+        sparks.emit({
+          x: tmpW.x, y: tmpW.y, z: tmpW.z,
+          vx: Math.cos(a) * s, vy: rnd(1, 5), vz: Math.sin(a) * s,
+          life: rnd(0.5, 1.1), s0: rnd(0.12, 0.26), s1: 0.04,
+          r: 0.72, g: 0.92, b: 1.0, grav: 1.2, drag: 0.8
+        });
+      }
+    }
+
+    /* --------------------------------------------------------- estado do dano */
+    var dmg = { health: 1, front: 0, rear: 0, left: 0, right: 0, partsGone: 0 };
+    var selfApply = true;
+    var smokeTimer = 0, tAcc = 0;
+
+    var overall = function () { return clamp(1 - dmg.health, 0, 1); };
+    var powerF = function () { return clamp(1 - 0.52 * dmg.front - 0.22 * overall(), 0.35, 1); };
+    var gripF = function () { return clamp(1 - 0.32 * overall(), 0.6, 1); };
+    var pullF = function () { return clamp((dmg.right - dmg.left) * 0.8, -0.45, 0.45); };
+
+    // mundo <-> carro sem depender da matriz (o grupo ainda tem a posição da
+    // frame anterior quando o evento 'collision' chega)
+    function carAngle() { return Math.PI - (state.heading || 0); }
+    function w2l(wx, wy, wz, out) {
+      var a = carAngle(), c = Math.cos(a), s = Math.sin(a);
+      var dx = wx - state.x, dz = wz - state.z;
+      return out.set(dx * c - dz * s, wy, dx * s + dz * c);
+    }
+    function d2l(dx, dy, dz, out) {
+      var a = carAngle(), c = Math.cos(a), s = Math.sin(a);
+      var lx = dx * c - dz * s, lz = dx * s + dz * c;
+      var len = Math.sqrt(lx * lx + dy * dy + lz * lz) || 1;
+      return out.set(lx / len, dy / len, lz / len);
+    }
+    function l2w(v) {
+      var a = carAngle(), c = Math.cos(a), s = Math.sin(a);
+      return v.set(state.x + v.x * c + v.z * s, v.y, state.z - v.x * s + v.z * c);
+    }
+
+    /* ------------------------------------------------------------------ HUD */
+    var hudEl = null, hudFill = null, hudPct = null, hudFlash = 0;
+    function buildHud() {
+      if (hudEl) return;
+      var host = document.getElementById('hud') || document.body;
+      hudEl = document.createElement('div');
+      hudEl.id = 'dmgHud';
+      hudEl.style.cssText = 'position:absolute;left:50%;transform:translateX(-50%);' +
+        'bottom:calc(24px + env(safe-area-inset-bottom));width:168px;pointer-events:none;' +
+        'opacity:.92;transition:opacity .35s ease';
+      hudEl.innerHTML =
+        '<div style="display:flex;justify-content:space-between;align-items:baseline;' +
+        'font:700 9px/1 ui-sans-serif,system-ui,-apple-system,sans-serif;letter-spacing:.22em;' +
+        'text-transform:uppercase;color:#9fb0cc;margin-bottom:4px">' +
+        '<span>Dano</span><span id="dmgPct" style="color:#eaf1ff;letter-spacing:.06em">0%</span></div>' +
+        '<div style="height:6px;border-radius:4px;background:rgba(255,255,255,.13);overflow:hidden;' +
+        'box-shadow:0 0 0 1px rgba(140,170,255,.18)">' +
+        '<div id="dmgFill" style="height:100%;width:0%;border-radius:4px;' +
+        'background:linear-gradient(90deg,#22e6d0,#ffd166,#ff4d5e);transition:width .12s linear"></div></div>';
+      host.appendChild(hudEl);
+      hudFill = hudEl.querySelector('#dmgFill');
+      hudPct = hudEl.querySelector('#dmgPct');
+    }
+
+    function updateHud(dt) {
+      if (!hudEl) return;
+      hudFlash = Math.max(0, hudFlash - dt * 2.2);
+      var pct = Math.round(overall() * 100);
+      hudFill.style.width = pct + '%';
+      hudPct.textContent = pct + '%' + (dmg.partsGone ? ' · ' + dmg.partsGone + ' peça' + (dmg.partsGone > 1 ? 's' : '') : '');
+      hudPct.style.color = pct > 65 ? '#ff8a95' : (pct > 30 ? '#ffd166' : '#eaf1ff');
+      hudEl.style.opacity = hudFlash > 0 ? 1 : 0.92;
+    }
+
+    /* -------------------------------------------------------------- impacto */
+    var tmpL = new V3(), tmpD = new V3();
+    var lastHit = -1;
+
+    function hit(wx, wy, wz, wdx, wdz, force) {
+      if (!body) return;
+      var now = performance.now();
+      if (now - lastHit < 90) return;          // não empilha amolgadelas no mesmo frame
+      lastHit = now;
+
+      var f = clamp(force / 24, 0.06, 1);
+      var p = w2l(wx, wy, wz, tmpL);
+      var d = d2l(wdx, 0, wdz, tmpD);
+      if (p.length() > 4.5) return;            // contacto fora do carro
+
+      // ---- amolgadela geométrica
+      var amp = 0.05 + 0.26 * f;
+      var rad = 0.50 + 0.72 * f;
+      dents.push({ x: p.x, y: p.y, z: p.z, dx: d.x, dy: d.y, dz: d.z, r: rad, amp: amp, seed: ++dentSeed });
+      if (dents.length > (tier() >= 2 ? MAX_DENTS : 12)) dents.shift();
+      rebuild();
+
+      // ---- zonas + saúde
+      if (p.z > 0.4) dmg.front = clamp(dmg.front + f * 0.75, 0, 1);
+      else if (p.z < -0.4) dmg.rear = clamp(dmg.rear + f * 0.7, 0, 1);
+      if (p.x < -0.25) dmg.left = clamp(dmg.left + f * 0.7, 0, 1);
+      else if (p.x > 0.25) dmg.right = clamp(dmg.right + f * 0.7, 0, 1);
+      dmg.health = clamp(dmg.health - (0.05 + 0.20 * f), 0, 1);
+
+      // ---- peças a saltar
+      var wd = new V3(wdx, 0, wdz);
+      if (wd.lengthSq() < 0.001) wd.set(0, 0, 1);
+      wd.normalize();
+      for (var i = 0; i < parts.length; i++) {
+        var pt = parts[i];
+        if (pt.gone) continue;
+        var dist = pt.anchor.distanceTo(p);
+        if (dist > 2.1) continue;
+        pt.dmg += f * (1.35 - dist / 2.1) * 1.15;
+        if (pt.dmg > pt.hp) { detach(pt, wd, 1 + f * 2.2); dmg.partsGone++; }
+      }
+
+      // ---- faíscas, fumo, vidro
+      sparkBurst(p.x, p.y, p.z, Math.round(9 + 26 * f), f);
+      smokePuff(p.x, p.y, p.z, Math.round(2 + 5 * f), false);
+      if (f > 0.42 && p.y > 0.95 && glass && glass.visible) {
+        glass.visible = false;
+        glassBurst(p.x, p.y, p.z);
+        smokePuff(p.x, p.y, p.z, 3, false);
+      }
+      if (f > 0.6) smokePuff(p.x, p.y, p.z, 4, true);
+
+      if (state) {
+        state.shake = Math.min(1.1, Math.max(state.shake || 0, 0.16 + 0.6 * f));
+        state.hitFlash = 1;
+      }
+      hudFlash = 1;
+    }
+
+    /* ---------------------------------------------------------------- rodas */
+    var hubs = [];
+    for (var hi = 0; hi < group.children.length; hi++) {
+      var o = group.children[hi];
+      if (o.isGroup && o.children.length === 2 && o.children[0].isMesh && o.children[1].isMesh &&
+        Math.abs(o.position.y - 0.44) < 0.22) hubs.push(o);
+    }
+    if (carDmg && carDmg.wheels && carDmg.wheels.length) hubs = carDmg.wheels.slice();
+    var damp2 = function (a, b, l, dt) { return a + (b - a) * (1 - Math.exp(-l * dt)); };
+
+    function updateWheels(dt) {
+      for (var i = 0; i < hubs.length; i++) {
+        var h = hubs[i];
+        var side = h.position.x < 0 ? -1 : 1;
+        var d = side < 0 ? dmg.left : dmg.right;
+        var toe = d > 0.35 ? side * 0.16 * (d - 0.35) / 0.65 : 0;
+        var camber = d > 0.35 ? -side * 0.13 * (d - 0.35) / 0.65 : 0;
+        h.rotation.y = damp2(h.rotation.y, toe, 6, dt);
+        h.rotation.z = damp2(h.rotation.z, camber, 6, dt);
+      }
+    }
+
+    /* ---------------------------------------------------------------- reset */
+    function reset() {
+      dents.length = 0;
+      dentSeed = 0;
+      rebuild();
+      for (var i = 0; i < parts.length; i++) {
+        var pt = parts[i];
+        if (pt.gone) {
+          for (var k = 0; k < pt.home.length; k++) {
+            var h = pt.home[k];
+            if (h.mesh.parent) h.mesh.parent.remove(h.mesh);
+            group.add(h.mesh);
+            h.mesh.position.copy(h.pos);
+            h.mesh.quaternion.copy(h.quat);
+            h.mesh.visible = h.visible;
+          }
+          pt.gone = false;
+        }
+        pt.dmg = 0;
+      }
+      for (var d = 0; d < debris.length; d++) if (debris[d].mesh.parent) debris[d].mesh.parent.remove(debris[d].mesh);
+      debris.length = 0;
+      dmg.health = 1; dmg.front = 0; dmg.rear = 0; dmg.left = 0; dmg.right = 0; dmg.partsGone = 0;
+      sparks.clear(); smoke.clear();
+      if (glass) glass.visible = true;
+      for (var w = 0; w < hubs.length; w++) { hubs[w].rotation.y = 0; hubs[w].rotation.z = 0; }
+      hudFlash = 0;
+      lastHit = -1;
+    }
+
+    /* ------------------------------------------------------------- integração */
+    R.on('collision', function (c) {
+      if (!c) return;
+      if (c.kind === 'wall') {
+        var nx = (typeof c.normalX === 'number' && c.normalX) ? c.normalX : -(c.x < 0 ? -1 : 1);
+        hit(c.x - nx * 0.95, 0.72, c.z, nx, 0, c.impact || 0);
+      } else {
+        var ox = (typeof c.otherX === 'number') ? c.otherX : c.x;
+        var oz = (typeof c.otherZ === 'number') ? c.otherZ : c.z - 3.4;
+        var dx = c.x - ox, dz = c.z - oz;
+        if (Math.abs(dx) < 0.08 && Math.abs(dz) < 0.08) dx = 1;
+        hit((c.x + ox) * 0.5, 0.68, (c.z + oz) * 0.5, dx, dz, c.impact || 0);
+      }
+    });
+
+    R.on('level', function () { reset(); });
+
+    R.on('frame', function (e) {
+      var dt = Math.min((e && e.dt) || 0.0166, 0.05);
+      sparks.update(dt);
+      smoke.update(dt);
+      updateDebris(dt);
+      updateWheels(dt);
+
+      if (state.running && overall() > 0.32 && tier() >= 1) {
+        smokeTimer -= dt;
+        if (smokeTimer <= 0) {
+          smokeTimer = 0.10 + 0.30 * (1 - overall());
+          var sz = dmg.front > 0.25 ? 1.55 : -1.55;
+          smokePuff(0, 1.0, sz, tier() >= 2 ? 2 : 1, dmg.health < 0.3);
+        }
+      }
+
+      if (api.selfApply && state.running) {
+        var pw = powerF();
+        if (pw < 0.995) state.speed *= 1 - (1 - pw) * 0.85 * dt;
+        var pull = pullF();
+        if (pull) state.heading += pull * dt * clamp((state.speed || 0) / 9, 0, 1);
+      }
+
+      tAcc += dt;
+      if (tAcc > 0.1) { tAcc = 0; updateHud(dt); }
+    });
+
+    var api = {
+      reset: reset,
+      hit: hit,
+      selfApply: selfApply,
+      get health() { return dmg.health; },
+      get power() { return powerF(); },
+      get grip() { return gripF(); },
+      get steerPull() { return pullF(); },
+      get zones() { return { front: dmg.front, rear: dmg.rear, left: dmg.left, right: dmg.right }; },
+      get parts() { return dmg.partsGone; },
+      get partList() { return parts.map(function (p) { return { key: p.key, gone: p.gone }; }); }
+    };
+    R.damage = api;
+
+    buildHud();
+    reset();
+    console.log('[damage] ativo · ' + parts.length + ' peças · ' + N + ' vértices deformáveis');
+  }
+})();
+
+
+// ===== 12 · ILUMINAÇÃO (equipa de iluminação) ==============================
+// Módulo autónomo. Não toca nos ficheiros 01–06 nem no render loop.
+// Lê window.UnityRace, usa os hooks 'level' / 'quality' / 'frame'.
+// Tudo o que é caro respeita q.tier (0/1/2) e desliga-se no tier 0.
+//
+// O que faz:
+//   1. Cones volumétricos das luzes de rua: shader novo, com instancing a
+//      sério (o original desenhava as 28 cópias no origem do mundo), bordos
+//      suaves, tremor de lâmpada e desaparecimento na neblina.
+//   2. Brilho nas lâmpadas (sprites) + poças de luz no chão mais fortes.
+//   3. Luz real das lâmpadas e dos faróis no asfalto (o asfalto é um shader
+//      próprio e não recebia luz nenhuma): poças, especular molhado, riscas
+//      de luz esticadas na estrada molhada.
+//   4. Faróis do jogador: dois feixes volumétricos, brilho nos faróis e o
+//      spotlight existente reforçado.
+//   5. Trânsito: poças de luz dos faróis e dos farolins no chão.
+//   6. Céu: nuvens à deriva, disco de sol/lua, névoa no horizonte, dithering.
+//   7. Pós-processamento: limiar do bloom por hora do dia, split-tone e
+//      dithering na correção de cor.
+//   8. Degradação automática por q.tier.
+
+(function () {
+  var U = window.UnityRace;
+  if (!U) return;
+  var T = U.THREE;
+  var clamp = function (v, a, b) { return v < a ? a : (v > b ? b : v); };
+
+  // ---------------------------------------------------------------- texturas
+  function glowTexture() {
+    var S = 128, c = document.createElement('canvas');
+    c.width = c.height = S;
+    var x = c.getContext('2d');
+    var g = x.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    g.addColorStop(0.0, 'rgba(255,255,255,1)');
+    g.addColorStop(0.25, 'rgba(255,246,224,0.62)');
+    g.addColorStop(0.6, 'rgba(255,236,200,0.18)');
+    g.addColorStop(1.0, 'rgba(255,230,190,0)');
+    x.fillStyle = g;
+    x.fillRect(0, 0, S, S);
+    var t = new T.CanvasTexture(c);
+    t.colorSpace = T.SRGBColorSpace;
+    return t;
+  }
+  var glowTex = glowTexture();
+
+  // ------------------------------------------------------- objetos da cena
+  var skyMesh = null, road = null;
+  U.scene.traverse(function (o) {
+    var m = o.material;
+    if (!m || !m.uniforms) return;
+    if (!skyMesh && m.uniforms.uTop) skyMesh = o;
+    if (!road && m.uniforms.uWet) road = o;
+  });
+  var city = U.city;
+  var coneMesh = city && city.M ? city.M.cone : null;
+
+  // --------------------------------------------------- chuva (aspeto)
+  // O sprite original é um risco de 8x64 px: ampliado parece neve. Aqui
+  // troca-se por um risco fino com bordos suaves, para a chuva ler como chuva.
+  function rainStreakTexture() {
+    var W = 32, H = 128, c = document.createElement('canvas');
+    c.width = W; c.height = H;
+    var x = c.getContext('2d');
+    var g = x.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0.0, 'rgba(210,230,255,0)');
+    g.addColorStop(0.35, 'rgba(220,238,255,0.55)');
+    g.addColorStop(0.62, 'rgba(235,246,255,0.95)');
+    g.addColorStop(1.0, 'rgba(210,230,255,0)');
+    x.fillStyle = g;
+    x.fillRect(W / 2 - 2, 0, 4, H);
+    x.filter = 'blur(1.6px)';
+    x.fillRect(W / 2 - 1.5, 0, 3, H);
+    x.filter = 'none';
+    var t = new T.CanvasTexture(c);
+    t.colorSpace = T.SRGBColorSpace;
+    return t;
+  }
+  var rainTex2 = rainStreakTexture();
+  function tuneRain() {
+    if (!city || !city.rainMat) return;
+    var m = city.rainMat;
+    m.map = rainTex2;
+    m.size = tier >= 2 ? 14 : 11;
+    m.opacity = 0.30;
+    m.color.setHex(0xaec9e8);
+    m.needsUpdate = true;
+  }
+
+  // =========================================================== 1 · CÉU
+  var SKY_FRAG = [
+    'uniform vec3 uTop, uBottom, uSun, uSunColor, uHazeColor;',
+    'uniform float uSunPow, uSunStr, uStars, uExp, uTime, uMoon, uClouds, uHaze;',
+    'varying vec3 vDir;',
+    'float hash(vec3 p){ p = fract(p * 0.3183099 + vec3(0.11,0.17,0.13)); p *= 17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }',
+    'float hash2(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }',
+    'float vnoise(vec2 p){',
+    '  vec2 i = floor(p), f = fract(p); f = f*f*(3.0-2.0*f);',
+    '  float a = hash2(i), b = hash2(i+vec2(1.0,0.0)), c = hash2(i+vec2(0.0,1.0)), d = hash2(i+vec2(1.0,1.0));',
+    '  return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);',
+    '}',
+    'float fbm(vec2 p){ float v = 0.0, a = 0.5; for (int i = 0; i < 4; i++){ v += a * vnoise(p); p *= 2.03; a *= 0.5; } return v; }',
+    'void main(){',
+    '  vec3 d = normalize(vDir);',
+    '  float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);',
+    '  float hh = clamp(d.y, 0.0, 1.0);',
+    '  vec3 col = mix(uBottom, uTop, pow(h, uExp));',
+    // névoa do horizonte: o ar distante ganha a cor do nevoeiro
+    '  float band = pow(1.0 - hh, 7.0) * smoothstep(-0.08, 0.30, d.y);',
+    '  col = mix(col, uHazeColor, clamp(uHaze, 0.0, 1.0) * band);',
+    // sol / lua
+    '  float s = max(dot(d, normalize(uSun)), 0.0);',
+    '  col += uSunColor * pow(s, uSunPow) * uSunStr;',
+    '  col += uSunColor * pow(s, 8.0) * uSunStr * 0.18;',
+    '  float disc = smoothstep(0.99955, 0.99985, s);',
+    '  col += uSunColor * disc * (0.55 + uMoon * 1.45);',
+    // nuvens
+    '  if (uClouds > 0.001) {',
+    '    vec2 cp = d.xz / max(hh + 0.60, 0.30) * 0.85 + vec2(uTime * 0.005, uTime * 0.003);',
+    '    float c = fbm(cp);',
+    '    c = smoothstep(0.50, 0.94, c) * smoothstep(0.04, 0.34, hh);',
+    '    float litc = 0.35 + 0.65 * pow(s, 2.0);',
+    '    vec3 cloudCol = mix(uBottom * 0.55, uSunColor * 1.05, litc * (0.55 - 0.35 * uMoon));',
+    '    col = mix(col, cloudCol, clamp(c * uClouds, 0.0, 0.75));',
+    '  }',
+    // estrelas
+    '  if (uStars > 0.0) {',
+    '    vec3 g = floor(d * 760.0);',
+    '    float n = hash(g);',
+    '    float tw = 0.65 + 0.35 * sin(uTime * 1.7 + n * 30.0);',
+    '    col += vec3(step(0.9988, n)) * uStars * tw * smoothstep(0.06, 0.42, d.y) * 0.42;',
+    '  }',
+    '  col += (hash(d * 2048.0) - 0.5) * 0.006;',
+    '  gl_FragColor = vec4(max(col, 0.0), 1.0);',
+    '}'
+  ].join('\n');
+
+  if (skyMesh) {
+    var su = skyMesh.material.uniforms;
+    su.uMoon = { value: 0 };
+    su.uClouds = { value: 0 };
+    su.uHaze = { value: 0.3 };
+    su.uHazeColor = { value: new T.Color(0x8fa6c0) };
+    skyMesh.material.fragmentShader = SKY_FRAG;
+    skyMesh.material.needsUpdate = true;
+  }
+
+  // ================================================= 2 · ASFALTO ILUMINADO
+  var ROAD_FRAG = [
+    'uniform sampler2D tDiffuse;',
+    'uniform sampler2D uNoise;',
+    'uniform vec3 uBase, uLine, uFogColor, uCamPos;',
+    'uniform float uWet, uTime, uFogD, uRoadHalf;',
+    'uniform vec3 uLampPos[8];',
+    'uniform vec3 uLampCol;',
+    'uniform float uLampCount, uLampPow, uTaps;',
+    'uniform vec3 uHeadPos, uHeadDir, uHeadCol;',
+    'uniform float uHeadOn;',
+    'varying vec4 vUv;',
+    'varying vec3 vWorld;',
+    'void main(){',
+    '  vec2 nUv = vWorld.xz * 0.035;',
+    '  vec3 n1 = texture2D(uNoise, nUv).rgb;',
+    '  vec3 n2 = texture2D(uNoise, nUv * 3.7 + vec2(uTime * 0.01, 0.0)).rgb;',
+    '  float grain = n1.r * 0.6 + n2.g * 0.4;',
+    '  vec3 V = normalize(uCamPos - vWorld);',
+    '  float fres = pow(1.0 - clamp(V.y, 0.0, 1.0), 3.2);',
+    '  float puddle = smoothstep(0.42, 0.86, grain);',
+    '  float wet = uWet * (0.08 + 0.60 * fres) * (0.45 + 0.85 * puddle);',
+    '  wet = clamp(wet, 0.0, 0.74);',
+    // reflexo planar, esticado ao longo da vista: a estrada molhada borra em riscas
+    '  vec4 uv = vUv;',
+    '  uv.xy += (vec2(n1.g, n1.b) - 0.5) * 0.010;',
+    '  float spread = 0.0020 + 0.0016 * grain + 0.0035 * uWet;',
+    '  vec3 refl = vec3(0.0);',
+    '  float wsum = 0.0;',
+    '  for (int k = 0; k < 8; k++) {',
+    '    if (float(k) >= uTaps) break;',
+    '    float a = float(k) / 7.0 - 0.5;',
+    '    vec4 uu = uv;',
+    '    uu.xy += vec2(a * spread * 2.0, a * spread * 0.7) * uu.w;',
+    '    float w = 1.0 - abs(a) * 1.15;',
+    '    refl += texture2DProj(tDiffuse, uu).rgb * w;',
+    '    wsum += w;',
+    '  }',
+    '  refl /= max(wsum, 0.001);',
+    // luz das lâmpadas de rua (até 8, as mais próximas)
+    '  vec3 lit = vec3(0.0);',
+    '  vec3 spec = vec3(0.0);',
+    '  for (int i = 0; i < 8; i++) {',
+    '    if (float(i) >= uLampCount) break;',
+    '    vec3 Lv = uLampPos[i] - vWorld;',
+    '    float d2 = dot(Lv, Lv);',
+    '    float att = 1.0 / (1.0 + d2 * 0.030);',
+    '    vec3 Ln = normalize(Lv);',
+    '    lit += uLampCol * att * clamp(Ln.y, 0.0, 1.0);',
+    '    vec3 R = reflect(-Ln, vec3(0.0, 1.0, 0.0));',
+    '    spec += uLampCol * pow(max(dot(R, V), 0.0), 90.0) * att * 2.4;',
+    '  }',
+    // feixes dos faróis do jogador
+    '  if (uHeadOn > 0.001) {',
+    '    vec3 toH = vWorld - uHeadPos;',
+    '    float dH = length(toH);',
+    '    vec3 Hd = toH / max(dH, 0.001);',
+    '    float cone = smoothstep(0.925, 0.996, dot(Hd, uHeadDir));',
+    '    float att = uHeadOn / (1.0 + dH * dH * 0.0045);',
+    '    lit += uHeadCol * cone * att * 0.62;',
+    '    vec3 Ln = normalize(uHeadPos - vWorld);',
+    '    vec3 R = reflect(-Ln, vec3(0.0, 1.0, 0.0));',
+    '    spec += uHeadCol * pow(max(dot(R, V), 0.0), 60.0) * cone * att * 0.9;',
+    '  }',
+    // chuva a bater no molhado: cintilação no especular
+    '  float ripple = 0.5 + 0.5 * sin(n2.r * 30.0 - uTime * 7.0);',
+    '  spec *= 0.75 + 0.5 * ripple * uWet;',
+    '  vec3 base = uBase * (0.85 + grain * 1.5);',
+    '  vec3 col = mix(base, refl * 0.86, wet);',
+    '  col += lit * (0.24 + 0.30 * puddle) * uLampPow;',
+    '  col += spec * wet;',
+    // marcas de estrada
+    '  float ax = abs(vWorld.x);',
+    '  float dash = step(0.52, fract(vWorld.z * 0.0714));',
+    '  float lane = 0.0;',
+    '  if (abs(ax - 7.0) < 0.13) lane = dash * 0.9;',
+    '  if (ax < 0.13) lane = dash * 0.9;',
+    '  if (abs(ax - 13.25) < 0.16) lane = 1.0;',
+    '  float wear = 0.55 + 0.45 * n2.r;',
+    '  lane *= wear;',
+    '  col = mix(col, uLine * (0.85 + 0.5 * fres) * wear, lane * 0.95);',
+    // nevoeiro igual ao FogExp2
+    '  float d = length(uCamPos - vWorld);',
+    '  float f = 1.0 - exp(-uFogD * uFogD * d * d);',
+    '  col = mix(col, uFogColor, clamp(f, 0.0, 0.96));',
+    '  gl_FragColor = vec4(col, 1.0);',
+    '}'
+  ].join('\n');
+
+  var roadU = null;
+  if (road) {
+    roadU = road.material.uniforms;
+    roadU.uLampPos = { value: new Float32Array(24) };
+    roadU.uLampCol = { value: new T.Color(0xffd9a0) };
+    roadU.uLampCount = { value: 0 };
+    roadU.uLampPow = { value: 1 };
+    roadU.uTaps = { value: 7 };
+    roadU.uHeadPos = { value: new T.Vector3() };
+    roadU.uHeadDir = { value: new T.Vector3(0, 0, -1) };
+    roadU.uHeadCol = { value: new T.Color(0xfff2d8) };
+    roadU.uHeadOn = { value: 0 };
+    road.material.fragmentShader = ROAD_FRAG;
+    road.material.needsUpdate = true;
+  }
+
+  // ============================= 3 · CONES VOLUMÉTRICOS DAS LUZES DE RUA
+  var CONE_VERT = [
+    'varying float vY;',
+    'varying vec3 vN;',
+    'varying vec3 vV;',
+    'void main(){',
+    '  vY = position.y + 0.5;',
+    '  vec4 wp = vec4(position, 1.0);',
+    '  vec3 n = normal;',
+    '  #ifdef USE_INSTANCING',
+    '    wp = instanceMatrix * wp;',
+    '    n = mat3(instanceMatrix) * n;',
+    '  #endif',
+    '  wp = modelMatrix * wp;',
+    '  vN = normalize(mat3(modelMatrix) * n);',
+    '  vV = normalize(cameraPosition - wp.xyz);',
+    '  gl_Position = projectionMatrix * viewMatrix * wp;',
+    '}'
+  ].join('\n');
+
+  var CONE_FRAG = [
+    'uniform vec3 uColor;',
+    'uniform float uOpacity, uTime, uFogD;',
+    'varying float vY;',
+    'varying vec3 vN;',
+    'varying vec3 vV;',
+    'void main(){',
+    '  float vert = pow(clamp(vY, 0.0, 1.0), 2.1);',
+    '  float edge = 1.0 - abs(dot(normalize(vN), normalize(vV)));',
+    '  float a = vert * (0.62 + 0.38 * pow(edge, 1.6)) * uOpacity;',
+    '  a *= 0.88 + 0.12 * sin(uTime * 1.7 + vY * 7.0);',
+    '  gl_FragColor = vec4(uColor, a);',
+    '}'
+  ].join('\n');
+
+  var coneMat = new T.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new T.Color(0xffe0a8) },
+      uOpacity: { value: 0.12 },
+      uTime: { value: 0 },
+      uFogD: { value: 0.003 }
+    },
+    vertexShader: CONE_VERT,
+    fragmentShader: CONE_FRAG,
+    transparent: true,
+    depthWrite: false,
+    blending: T.AdditiveBlending,
+    side: T.DoubleSide,
+    fog: false
+  });
+  if (coneMesh) coneMesh.material = coneMat;
+
+  // brilho nas lâmpadas (Points, sempre virados à câmara, alimentam o bloom)
+  var LAMP_MAX = coneMesh ? coneMesh.count : 28;
+  var lampGlowGeo = new T.BufferGeometry();
+  var lampGlowPos = new Float32Array(LAMP_MAX * 3);
+  lampGlowGeo.setAttribute('position', new T.BufferAttribute(lampGlowPos, 3));
+  var lampGlowMat = new T.PointsMaterial({
+    map: glowTex, size: 0.55, sizeAttenuation: true, transparent: true,
+    depthWrite: false, blending: T.AdditiveBlending, color: 0xffe3b4, opacity: 0.7
+  });
+  var lampGlow = new T.Points(lampGlowGeo, lampGlowMat);
+  lampGlow.frustumCulled = false;
+  lampGlow.renderOrder = 4;
+  U.scene.add(lampGlow);
+
+  // ============================================== 4 · FARÓIS DO JOGADOR
+  var BEAM_FRAG = [
+    'uniform vec3 uColor;',
+    'uniform float uOpacity, uTime;',
+    'varying float vY;',
+    'varying vec3 vN;',
+    'varying vec3 vV;',
+    'void main(){',
+    '  float vert = pow(clamp(vY, 0.0, 1.0), 2.2);',
+    '  float edge = 1.0 - abs(dot(normalize(vN), normalize(vV)));',
+    '  float a = vert * (0.30 + 0.70 * pow(edge, 1.6)) * uOpacity;',
+    '  gl_FragColor = vec4(uColor, a);',
+    '}'
+  ].join('\n');
+
+  var beamMat = new T.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new T.Color(0xfff0d2) },
+      uOpacity: { value: 0.0 },
+      uTime: { value: 0 }
+    },
+    vertexShader: CONE_VERT,
+    fragmentShader: BEAM_FRAG,
+    transparent: true, depthWrite: false, blending: T.AdditiveBlending,
+    side: T.DoubleSide, fog: false
+  });
+
+  var carGroup = U.car && U.car.group;
+  var beams = [], flares = [], carSpot = null, carFill = null;
+  if (carGroup) {
+    var beamGeo = new T.ConeGeometry(1.7, 26, 14, 1, true);
+    beamGeo.translate(0, -13, 0);
+    beamGeo.rotateX(-Math.PI / 2);              // ápice na origem, base a +Z
+    for (var bi = 0; bi < 2; bi++) {
+      var b = new T.Mesh(beamGeo, beamMat);
+      b.position.set(bi === 0 ? -0.62 : 0.62, 0.78, 2.3);
+      b.rotation.set(0.035, (bi === 0 ? 1 : -1) * 0.03, 0);
+      b.frustumCulled = false;
+      b.renderOrder = 3;
+      carGroup.add(b);
+      beams.push(b);
+    }
+    for (var fi = 0; fi < 2; fi++) {
+      var sp = new T.Sprite(new T.SpriteMaterial({
+        map: glowTex, color: 0xfff6e2, transparent: true,
+        blending: T.AdditiveBlending, depthWrite: false, opacity: 0.9
+      }));
+      sp.position.set(fi === 0 ? -0.62 : 0.62, 0.78, 2.42);
+      sp.scale.set(1.15, 1.15, 1);
+      carGroup.add(sp);
+      flares.push(sp);
+    }
+    carGroup.traverse(function (o) {
+      if (o.isSpotLight && !carSpot) carSpot = o;
+      if (o.isPointLight && !carFill) carFill = o;
+    });
+  }
+
+  // ======================================== 5 · TRÂNSITO: POÇAS DE LUZ
+  var TRAFFIC = (U.city && U.city.cars) ? Math.max(8, U.city.cars.length) : 14;
+  var poolGeo = new T.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+  var trafficPoolMat = new T.MeshBasicMaterial({
+    map: glowTex, transparent: true, depthWrite: false,
+    blending: T.AdditiveBlending, opacity: 0.75
+  });
+  var trafficPool = new T.InstancedMesh(poolGeo, trafficPoolMat, TRAFFIC);
+  trafficPool.instanceColor = new T.InstancedBufferAttribute(new Float32Array(TRAFFIC * 3), 3);
+  trafficPool.frustumCulled = false;
+  trafficPool.renderOrder = 2;
+  U.scene.add(trafficPool);
+
+  var dummy = new T.Object3D();
+  var tmpCol = new T.Color();
+
+  // ================================================== estado / ajustes
+  var lv0 = U.level || {};
+  var tier = U.q ? U.q.tier : 2;
+  var headOn = 0;
+
+  function onLevel(p) {
+    var lv = p && p.level ? p.level : U.level;
+    var dark = clamp(((lv.windowGlow || 0) - 0.35) / 0.9, 0, 1);
+    var storm = clamp((lv.rain || 0) / 2800, 0, 1);
+    var foggy = clamp(((lv.fogD || 0.003) - 0.0025) * 260, 0, 1);
+
+    if (skyMesh) {
+      var su = skyMesh.material.uniforms;
+      su.uMoon.value = dark;
+      su.uClouds.value = (0.04 + 0.26 * storm + 0.16 * foggy) * (tier >= 1 ? 1 : 0.3);
+      su.uHaze.value = clamp(0.08 + (lv.fogD || 0.003) * 55, 0, 0.45);
+      su.uHazeColor.value.setHex(lv.fog || 0x8fa6c0);
+    }
+
+    coneMat.uniforms.uOpacity.value = (lv.cone || 0.1) * 0.62;
+    coneMat.uniforms.uColor.value.setHex(0xffcf94);
+    coneMat.uniforms.uFogD.value = lv.fogD || 0.003;
+    lampGlowMat.opacity = clamp(0.22 + (lv.lampGlow || 1) * 0.26, 0, 0.8);
+    lampGlowMat.size = 0.42 + (lv.lampGlow || 1) * 0.2;
+    if (city && city.M && city.M.pool) {
+      city.M.pool.material.opacity = (lv.pool || 0.2) * 1.2;
+    }
+
+    // faróis
+    headOn = 0.35 + 0.65 * dark;
+    beamMat.uniforms.uOpacity.value = (0.02 + 0.085 * dark + 0.05 * storm) * (tier > 0 ? 1 : 0);
+    for (var i = 0; i < flares.length; i++) flares[i].material.opacity = 0.18 + 0.45 * dark;
+    if (carFill) carFill.intensity = 0.45 + 2.1 * dark;
+    if (carSpot) {
+      carSpot.intensity = 20 + 110 * dark;
+      carSpot.angle = 0.5;
+      carSpot.penumbra = 0.6;
+      carSpot.distance = 70;
+    }
+    if (roadU) {
+      roadU.uLampCol.value.setHex(0xffd9a0).multiplyScalar(0.35 + 0.65 * dark);
+      roadU.uLampPow.value = 0.16 + 0.38 * (lv.lampGlow || 1) * (0.35 + 0.65 * dark);
+      roadU.uHeadCol.value.setHex(0xfff2d8);
+      roadU.uHeadOn.value = headOn * (0.25 + 0.75 * dark);
+    }
+    trafficPoolMat.opacity = 0.28 + 0.5 * dark;
+
+    if (U.bloom) {
+      U.bloom.threshold = 0.95 - 0.13 * dark;
+      U.bloom.radius = 0.5 + 0.18 * dark;
+      if (tier > 0) U.bloom.strength = (lv.bloom || 0.5) * 0.8;
+    }
+    if (U.cc) {
+      U.cc.uniforms.uSat.value = (lv.sat || 1.05) * 1.02;
+      U.cc.uniforms.uContrast.value = (lv.contrast || 1.03) * 1.02;
+    }
+  }
+
+  function onQuality(p) {
+    tier = p && typeof p.tier === 'number' ? p.tier : tier;
+    var taps = tier >= 2 ? 7 : tier === 1 ? 5 : 3;
+    if (roadU) roadU.uTaps.value = taps;
+    var rt = road && road.getRenderTarget ? road.getRenderTarget() : null;
+    if (rt && rt.setSize) rt.setSize(tier >= 2 ? 768 : tier === 1 ? 320 : 128, tier >= 2 ? 768 : tier === 1 ? 320 : 128);
+    coneMat.uniforms.uOpacity.value = (U.level && U.level.cone ? U.level.cone : 0.1) * 1.25 * (tier > 0 ? 1 : 0);
+    beamMat.uniforms.uOpacity.value *= (tier > 0 ? 1 : 0);
+    lampGlow.visible = tier > 0;
+    trafficPool.visible = tier > 0;
+    tuneRain();
+    if (U.bloom && tier === 0) U.bloom.strength *= 0.8;
+  }
+
+  // ------------------------------------------------------- atualização
+  var m4 = new T.Matrix4();
+  var pos = new T.Vector3();
+  var lampCount = 0;
+
+  function updateLamps(z) {
+    if (!coneMesh) return;
+    var out = roadU ? roadU.uLampPos.value : null;
+    var n = 0;
+    var best = [];
+    var i, dz;
+    for (i = 0; i < coneMesh.count; i++) {
+      coneMesh.getMatrixAt(i, m4);
+      pos.setFromMatrixPosition(m4);
+      var lx = pos.x, ly = pos.y + 4.0, lz = pos.z;   // ápice do cone = lâmpada
+      lampGlowPos[i * 3] = lx;
+      lampGlowPos[i * 3 + 1] = ly - 0.15;
+      lampGlowPos[i * 3 + 2] = lz;
+      dz = lz - z;
+      if (dz > -35 && dz < 150) best.push([Math.abs(dz), lx, ly, lz]);
+    }
+    lampGlowGeo.attributes.position.needsUpdate = true;
+    best.sort(function (a, b) { return a[0] - b[0]; });
+    var lim = Math.min(best.length, 8);
+    if (out) {
+      for (i = 0; i < lim; i++) {
+        out[i * 3] = best[i][1];
+        out[i * 3 + 1] = best[i][2];
+        out[i * 3 + 2] = best[i][3];
+      }
+      n = lim;
+    }
+    lampCount = n;
+    if (roadU) roadU.uLampCount.value = n;
+  }
+
+  function updateTrafficPools() {
+    var cars = U.city && U.city.cars;
+    if (!cars) return;
+    var k = Math.min(cars.length, TRAFFIC);
+    for (var i = 0; i < k; i++) {
+      var c = cars[i];
+      var ahead = c.oncoming ? 13 : -9;
+      dummy.position.set(c.x, 0.04, c.z + ahead);
+      dummy.rotation.set(0, 0, 0);
+      dummy.scale.set(c.oncoming ? 4.6 : 2.6, 1, c.oncoming ? 20 : 7);
+      dummy.updateMatrix();
+      trafficPool.setMatrixAt(i, dummy.matrix);
+      if (c.oncoming) tmpCol.setHex(0xfff0cc).multiplyScalar(0.55);
+      else tmpCol.setHex(0xff2a1e).multiplyScalar(0.5);
+      trafficPool.instanceColor.setXYZ(i, tmpCol.r, tmpCol.g, tmpCol.b);
+    }
+    trafficPool.count = k;
+    trafficPool.instanceMatrix.needsUpdate = true;
+    trafficPool.instanceColor.needsUpdate = true;
+  }
+
+  var tAcc = 0;
+  function onFrame(p) {
+    tAcc += p.dt || 0;
+    if (tAcc < 0.033) return;               // ~30 Hz chega para a luz
+    tAcc = 0;
+    updateLamps(p.z);
+    updateTrafficPools();
+    if (roadU) {
+      var h = p.heading || 0;
+      roadU.uHeadPos.value.set(p.x, 0.85, p.z);
+      roadU.uHeadDir.value.set(Math.sin(h), -0.03, -Math.cos(h)).normalize();
+    }
+    if (coneMat) coneMat.uniforms.uTime.value += 0.033;
+    if (beamMat) beamMat.uniforms.uTime.value += 0.033;
+  }
+
+  // ------------------------------------------------------------ ligar
+  U.on('level', onLevel);
+  U.on('quality', onQuality);
+  U.on('frame', onFrame);
+
+  tuneRain();
+  onQuality({ tier: U.q ? U.q.tier : 2 });
+  onLevel({ level: lv0 });
+  updateLamps(U.state ? U.state.z : 0);
+})();
+
+
+/* ===== 13 · animações 3D ===================================================
+   Módulo da equipa de ANIMAÇÕES. Corre depois do núcleo (01-06) e não toca no
+   loop: lê window.UnityRace e reage aos eventos 'collision', 'level', 'quality'.
+   Para o trabalho por frame instala-se imediatamente antes do render (não
+   altera nada do núcleo).
+
+   O que faz:
+   - suspensão com molas: mergulha a travar, agacha a acelerar, inclina-se para
+     fora nas curvas, absorve a estrada e salta nos impactos;
+   - rodas: giram à velocidade real, as da frente viram com a direção, as de trás
+     bloqueiam com o travão de mão, cada uma com o seu curso de suspensão;
+   - câmara: FOV com velocidade, deriva lateral no drift, rolamento na curva,
+     shake suave (sem tremeliques) e pontapé nos impactos;
+   - impactos: faíscas, fumo, salto da carroçaria e empurrão na câmara;
+   - partículas: água levantada pelos pneus em piso molhado, fumo de pneu no drift;
+   - trânsito: muda de faixa, varia a velocidade, respira como trânsito a sério.
+
+   Qualidade: tudo respeita q.tier. Tier 2 completo, tier 1 a 55%, tier 0 só o
+   essencial (faíscas curtas, sem fumo, câmara sem deriva).
+   ========================================================================= */
+(function () {
+  'use strict';
+
+  var UR = window.UnityRace;
+  if (!UR) { console.warn('[anim] window.UnityRace não existe — módulo 13 inativo'); return; }
+
+  var THREE = UR.THREE;
+  var scene = UR.scene;
+  var camera = UR.camera;
+  var car = UR.car;
+  var city = UR.city;
+  var state = UR.state;
+  var input = UR.input;
+  var q = UR.q;
+
+  var clamp = function (v, a, b) { return v < a ? a : (v > b ? b : v); };
+  var lerp = function (a, b, t) { return a + (b - a) * t; };
+  var damp = function (a, b, l, dt) { return lerp(a, b, 1 - Math.exp(-l * dt)); };
+  var rand = function (a, b) { return a + Math.random() * (b - a); };
+
+  // ---------------------------------------------------------------- qualidade
+  var budget = 1, softOn = true, camFx = true;
+
+  function setTier(tier) {
+    budget = tier >= 2 ? 1 : (tier === 1 ? 0.55 : 0.28);
+    softOn = tier > 0;
+    camFx = tier > 0;
+    if (!softOn) soft.clear();
+  }
+
+  // ---------------------------------------------------------------- partículas
+  function glowTexture() {
+    var S = 64, c = document.createElement('canvas');
+    c.width = c.height = S;
+    var x = c.getContext('2d');
+    var g = x.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+    g.addColorStop(0, 'rgba(255,255,255,1)');
+    g.addColorStop(0.35, 'rgba(255,255,255,0.62)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = g;
+    x.fillRect(0, 0, S, S);
+    var t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }
+
+  var PARTICLE_TEX = glowTexture();
+
+  // Roda com raios desenhados: sem isto o pneu é um cilindro liso e o giro não
+  // se vê. A face é o último elemento do cubo, por fora da jante.
+  function rimFaceTexture() {
+    var S = 128, c = document.createElement('canvas');
+    c.width = c.height = S;
+    var x = c.getContext('2d');
+    x.translate(S / 2, S / 2);
+    x.fillStyle = '#c6ced8';
+    for (var i = 0; i < 5; i++) {
+      x.save();
+      x.rotate(i * Math.PI * 2 / 5);
+      x.beginPath();
+      x.moveTo(-6, -8); x.lineTo(6, -8); x.lineTo(10, -S * 0.42); x.lineTo(-10, -S * 0.42);
+      x.closePath(); x.fill();
+      x.restore();
+    }
+    x.beginPath(); x.arc(0, 0, 18, 0, Math.PI * 2); x.fillStyle = '#eef3f9'; x.fill();
+    x.beginPath(); x.arc(0, 0, 8, 0, Math.PI * 2); x.fillStyle = '#20262e'; x.fill();
+    var t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.anisotropy = 4;
+    return t;
+  }
+
+  var rimFaceMat = new THREE.MeshStandardMaterial({
+    map: rimFaceTexture(), metalness: 0.6, roughness: 0.4,
+    transparent: true, alphaTest: 0.06, side: THREE.DoubleSide
+  });
+  var rimFaceGeo = new THREE.CircleGeometry(0.272, 20);
+
+  function makePool(max, blending) {
+    var pos = new Float32Array(max * 3);
+    var col = new Float32Array(max * 3);
+    var alp = new Float32Array(max);
+    var siz = new Float32Array(max);
+    var vel = new Float32Array(max * 3);
+    var life = new Float32Array(max);
+    var ttl = new Float32Array(max);
+    var grav = new Float32Array(max);
+    var drag = new Float32Array(max);
+    var grow = new Float32Array(max);
+
+    var geo = new THREE.BufferGeometry();
+    var aPos = new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage);
+    var aCol = new THREE.BufferAttribute(col, 3).setUsage(THREE.DynamicDrawUsage);
+    var aAlp = new THREE.BufferAttribute(alp, 1).setUsage(THREE.DynamicDrawUsage);
+    var aSiz = new THREE.BufferAttribute(siz, 1).setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('position', aPos);
+    geo.setAttribute('aColor', aCol);
+    geo.setAttribute('aAlpha', aAlp);
+    geo.setAttribute('aSize', aSiz);
+    geo.setDrawRange(0, 0);
+
+    var mat = new THREE.ShaderMaterial({
+      uniforms: { uMap: { value: PARTICLE_TEX }, uScale: { value: 700 } },
+      vertexShader: [
+        'attribute float aSize; attribute float aAlpha; attribute vec3 aColor;',
+        'uniform float uScale;',
+        'varying float vA; varying vec3 vC;',
+        'void main(){',
+        '  vA = aAlpha; vC = aColor;',
+        '  vec4 mv = modelViewMatrix * vec4(position, 1.0);',
+        '  vA *= clamp((-mv.z - 1.5) / 3.0, 0.0, 1.0);',
+        '  gl_PointSize = clamp(aSize * uScale / max(1.5, -mv.z), 1.0, 70.0);',
+        '  gl_Position = projectionMatrix * mv;',
+        '}'
+      ].join('\n'),
+      fragmentShader: [
+        'uniform sampler2D uMap;',
+        'varying float vA; varying vec3 vC;',
+        'void main(){',
+        '  float a = texture2D(uMap, gl_PointCoord).a * vA;',
+        '  if (a < 0.01) discard;',
+        '  gl_FragColor = vec4(vC, a);',
+        '}'
+      ].join('\n'),
+      transparent: true, depthWrite: false, blending: blending, fog: false
+    });
+
+    var points = new THREE.Points(geo, mat);
+    points.frustumCulled = false;
+    points.renderOrder = 4;
+
+    var n = 0;
+
+    function spawn(x, y, z, vx, vy, vz, size, t, r, g, b, gy, dg, gr) {
+      if (n >= max) return;
+      var i = n++, i3 = i * 3;
+      pos[i3] = x; pos[i3 + 1] = y; pos[i3 + 2] = z;
+      vel[i3] = vx; vel[i3 + 1] = vy; vel[i3 + 2] = vz;
+      col[i3] = r; col[i3 + 1] = g; col[i3 + 2] = b;
+      siz[i] = size; alp[i] = 0;
+      life[i] = t; ttl[i] = t;
+      grav[i] = gy; drag[i] = dg; grow[i] = gr;
+    }
+
+    function clear() { n = 0; geo.setDrawRange(0, 0); }
+
+    function update(dt) {
+      var i = 0;
+      while (i < n) {
+        life[i] -= dt;
+        if (life[i] <= 0) {
+          n--;
+          if (i !== n) {
+            var a = i * 3, b = n * 3;
+            pos[a] = pos[b]; pos[a + 1] = pos[b + 1]; pos[a + 2] = pos[b + 2];
+            vel[a] = vel[b]; vel[a + 1] = vel[b + 1]; vel[a + 2] = vel[b + 2];
+            col[a] = col[b]; col[a + 1] = col[b + 1]; col[a + 2] = col[b + 2];
+            alp[i] = alp[n]; siz[i] = siz[n]; life[i] = life[n]; ttl[i] = ttl[n];
+            grav[i] = grav[n]; drag[i] = drag[n]; grow[i] = grow[n];
+          }
+          continue;
+        }
+        var i3 = i * 3;
+        var d = Math.exp(-drag[i] * dt);
+        vel[i3] *= d;
+        vel[i3 + 2] *= d;
+        vel[i3 + 1] = vel[i3 + 1] * d + grav[i] * dt;
+        pos[i3] += vel[i3] * dt;
+        pos[i3 + 1] += vel[i3 + 1] * dt;
+        pos[i3 + 2] += vel[i3 + 2] * dt;
+        if (pos[i3 + 1] < 0.04) {
+          pos[i3 + 1] = 0.04;
+          vel[i3 + 1] *= -0.3;
+          vel[i3] *= 0.72;
+          vel[i3 + 2] *= 0.72;
+        }
+        siz[i] *= 1 + grow[i] * dt;
+        var f = life[i] / ttl[i];
+        alp[i] = Math.min(1, (1 - f) * 7) * Math.pow(f, 0.65);
+        i++;
+      }
+      geo.setDrawRange(0, n);
+      if (n > 0) {
+        aPos.needsUpdate = true; aCol.needsUpdate = true;
+        aAlp.needsUpdate = true; aSiz.needsUpdate = true;
+      }
+    }
+
+    function setScale(s) { mat.uniforms.uScale.value = s; }
+
+    return { points: points, spawn: spawn, update: update, clear: clear, setScale: setScale };
+  }
+
+  var sparks = makePool(320, THREE.AdditiveBlending);
+  var soft = makePool(160, THREE.NormalBlending);
+  scene.add(sparks.points);
+  scene.add(soft.points);
+  soft.points.visible = true;
+
+  // --------------------------------------------------------------- carro: rig
+  var carGroup = car.group;
+  var rig = new THREE.Group();
+  var wheels = [];
+  var rigOK = false;
+
+  function looksLikeWheel(o) {
+    if (!o || o.type !== 'Group') return false;
+    var p = o.position;
+    return Math.abs(p.x) > 0.7 && Math.abs(p.x) < 1.45 &&
+      Math.abs(p.z) > 1.0 && Math.abs(p.z) < 2.3 &&
+      p.y > 0.15 && p.y < 0.85;
+  }
+
+  function buildRig() {
+    var hubs = [];
+    var known = car.wheels || (car.damage && car.damage.wheels);
+    if (known && known.length) {
+      for (var i = 0; i < known.length; i++) {
+        var w = known[i];
+        var h = (w && w.isObject3D) ? w : (w && (w.hub || w.group || w.mesh));
+        if (h && h.isObject3D) hubs.push(h);
+      }
+    }
+    if (!hubs.length) {
+      var kids = carGroup.children;
+      for (var k = 0; k < kids.length; k++) if (looksLikeWheel(kids[k])) hubs.push(kids[k]);
+    }
+    if (hubs.length < 4) {
+      console.warn('[anim] rodas do carro não reconhecidas (' + hubs.length + ') — só animo a carroçaria');
+      return false;
+    }
+
+    for (var j = 0; j < hubs.length; j++) {
+      var hub = hubs[j];
+      if (hub.userData.animWheel) {
+        wheels.push(hub.userData.animWheel);
+        continue;
+      }
+      var parent = hub.parent || carGroup;
+      var ox = hub.position.x, oy = hub.position.y, oz = hub.position.z;
+      var steerG = new THREE.Group();
+      steerG.position.set(ox, oy, oz);
+      steerG.userData.animSteer = true;
+      parent.add(steerG);
+      hub.position.set(0, 0, 0);
+      steerG.add(hub);
+      var rec = { steer: steerG, spin: hub, front: oz > 0, rear: oz <= 0, x: ox, baseY: oy };
+
+      // face com raios, para o giro da roda se ver
+      var face = new THREE.Mesh(rimFaceGeo, rimFaceMat);
+      face.rotation.y = Math.PI / 2;
+      face.position.x = ox < 0 ? -0.196 : 0.196;
+      hub.add(face);
+
+      hub.userData.animWheel = rec;
+      steerG.userData.animWheel = rec;
+      wheels.push(rec);
+    }
+
+    // tudo o que não é roda passa para o rig, que é quem se inclina e assenta
+    var rest = carGroup.children.slice();
+    for (var m = 0; m < rest.length; m++) {
+      if (rest[m].userData.animSteer) continue;
+      rig.add(rest[m]);
+    }
+    carGroup.add(rig);
+    return true;
+  }
+
+  rigOK = buildRig();
+
+  // --------------------------------------------------------------- suspensão
+  var spring = { x: 0, v: 0 };
+  function springStep(o, target, k, c, dt) {
+    o.v += ((target - o.x) * k - o.v * c) * dt;
+    o.x += o.v * dt;
+    return o.x;
+  }
+
+  var pitch = { x: 0, v: 0 };
+  var roll = { x: 0, v: 0 };
+  var heave = { x: 0, v: 0 };
+  var spin = 0, steerVis = 0, prevSpeed = 0, yawVis = 0, lastHeading = 0;
+  var bumpT = 0, kick = 0, animT = 0;
+
+  function carImpact(power) {
+    var p = clamp(power, 0.2, 1.6);
+    kick = Math.min(1.5, kick + p);
+    pitch.v += p * 2.6;
+    roll.v += (Math.random() - 0.5) * p * 3.6;
+    heave.v -= p * 1.6;
+  }
+
+  // ------------------------------------------------------------------ câmara
+  var camPos = new THREE.Vector3(0, 6, 12);
+  var camLook = new THREE.Vector3(0, 1.6, -14);
+  var camCur = new THREE.Vector3(0, 6, 12);   // estado próprio da câmara
+  var camRoll = 0, camShake = 0, camInit = false, fovS = 62;
+
+  function updateCamera(dt) {
+    var speed = Math.max(0, state.speed);
+    var sf = clamp(speed / 70, 0, 1);
+    var fx = Math.sin(state.heading), fz = -Math.cos(state.heading);
+    var lx = -Math.cos(state.heading), lz = -Math.sin(state.heading);
+
+    var hd = state.heading - lastHeading;
+    lastHeading = state.heading;
+    yawVis = damp(yawVis, Math.abs(hd) > 0.7 ? 0 : hd / Math.max(dt, 0.001), 8, dt);
+    yawVis = clamp(yawVis, -3, 3);
+
+    // shake: duas camadas de seno, sem ruído por frame (nada de tremeliques)
+    state.shake = Math.max(0, state.shake - dt * 5.2);
+    camShake = Math.max(0, camShake - dt * 3.2);
+    var s = state.shake + camShake;
+    var sx = (Math.sin(animT * 43.1) * 0.6 + Math.sin(animT * 27.7 + 1.3) * 0.4) * s * 0.5;
+    var sy = (Math.sin(animT * 37.3 + 2.1) * 0.6 + Math.sin(animT * 21.9) * 0.4) * s * 0.4;
+    var sz = Math.sin(animT * 31.7 + 0.7) * s * 0.26;
+
+    // o carro a fugir de lado puxa a câmara um pouco para fora
+    var lat = camFx ? clamp((state.slipX * lx + state.slipZ * lz) * 0.07, -1.3, 1.3) : 0;
+    var back = 9.0 + sf * 2.5;
+    var high = 3.78 + sf * 0.5;
+
+    camPos.set(
+      state.x - fx * back + lx * lat + sx,
+      high + sy,
+      state.z - fz * back + lz * lat + sz
+    );
+    if (!camInit) { camCur.copy(camPos); camInit = true; }
+    else camCur.lerp(camPos, 1 - Math.exp(-(9 + sf * 6) * dt));
+    camera.position.copy(camCur);
+
+    var ahead = 13 + sf * 6;
+    camLook.set(
+      state.x + fx * ahead + lx * lat * 1.7,
+      1.12 + sy * 0.35,
+      state.z + fz * ahead + lz * lat * 1.7
+    );
+    camera.lookAt(camLook);
+
+    var targetRoll = camFx ? clamp(-yawVis * speed * 0.0014, -0.05, 0.05) : 0;
+    targetRoll += Math.sin(animT * 33.9) * s * 0.016;
+    camRoll = damp(camRoll, targetRoll, 6, dt);
+    camera.rotateZ(camRoll);
+
+    var base = (window.innerWidth / window.innerHeight < 1) ? 74 : 62;
+    fovS = damp(fovS, base + Math.pow(sf, 1.3) * 16, 3.4, dt);
+    camera.fov = fovS;
+    camera.updateProjectionMatrix();
+  }
+
+  // ---------------------------------------------------------------- partículas
+  function impactAt(x, y, z, power) {
+    var ns = Math.round(clamp(power, 0.3, 1.6) * 32 * budget) + 5;
+    for (var i = 0; i < ns; i++) {
+      var a = Math.random() * Math.PI * 2;
+      var sp = rand(2.4, 9.5) * (0.6 + power * 0.6);
+      sparks.spawn(
+        x + rand(-0.5, 0.5), y + rand(-0.15, 0.45), z + rand(-0.4, 0.4),
+        Math.cos(a) * sp * 0.55, rand(1.0, 5.2) * power + 1.1, Math.sin(a) * sp * 0.55,
+        rand(0.035, 0.075), rand(0.22, 0.52),
+        rand(2.0, 2.9), rand(0.95, 1.6), rand(0.28, 0.55),
+        -13, 1.4, -0.15
+      );
+    }
+    if (!softOn) return;
+    var nm = Math.round(clamp(power, 0.3, 1.6) * 9 * budget) + 3;
+    for (var j = 0; j < nm; j++) {
+      var b = Math.random() * Math.PI * 2;
+      var s2 = rand(0.6, 3.0) * power;
+      soft.spawn(
+        x + rand(-0.5, 0.5), y + rand(0, 0.5), z + rand(-0.4, 0.4),
+        Math.cos(b) * s2, rand(0.4, 1.9), Math.sin(b) * s2,
+        rand(0.32, 0.7), rand(0.7, 1.4),
+        0.26, 0.26, 0.28, 0.7, 1.2, 0.55
+      );
+    }
+  }
+
+  function spray(x, z, bx, bz, outX, outZ) {
+    sparks.spawn(
+      x + rand(-0.22, 0.22), rand(0.05, 0.2), z + rand(-0.25, 0.25),
+      bx * rand(2.6, 6.8) + outX * rand(0.2, 1.4), rand(0.5, 2.4),
+      bz * rand(2.6, 6.8) + outZ * rand(0.2, 1.4),
+      rand(0.06, 0.15), rand(0.24, 0.46),
+      0.42, 0.52, 0.66, -9, 2.1, 0.3
+    );
+  }
+
+  function tyreSmoke(x, z, bx, bz) {
+    soft.spawn(
+      x + rand(-0.2, 0.2), rand(0.05, 0.24), z + rand(-0.2, 0.2),
+      bx * rand(0.5, 1.9) + rand(-0.4, 0.4), rand(0.3, 1.2), bz * rand(0.5, 1.9) + rand(-0.4, 0.4),
+      rand(0.26, 0.52), rand(0.45, 1.0),
+      0.68, 0.68, 0.7, 0.45, 1.2, 0.8
+    );
+  }
+
+  // ---------------------------------------------------------------- trânsito
+  var trafficT = 0;
+
+  function updateTraffic(dt) {
+    var cars = city.cars;
+    if (!cars) return;
+    for (var i = 0; i < cars.length; i++) {
+      var c = cars[i];
+      if (!c.__anim) {
+        c.__anim = true;
+        c.__lane = c.x;
+        c.__laneT = rand(2.5, 9);
+        c.__v0 = c.v;
+        c.__ph = Math.random() * 6.28;
+      }
+      if (Math.abs(c.x - c.__lane) > 8) c.__lane = c.x;   // o núcleo reciclou-o
+      if (c.v !== c.__v0) c.__v0 = c.v;                    // o núcleo mexeu na velocidade
+
+      c.v = c.__v0 * (1 + 0.07 * Math.sin(trafficT * 0.55 + c.__ph));
+
+      c.__laneT -= dt;
+      if (c.__laneT <= 0) {
+        c.__laneT = rand(3.5, 10);
+        var side = c.oncoming ? -1 : 1;
+        c.__lane = side * rand(2.6, 11.5);
+      }
+      c.x = damp(c.x, c.__lane, 1.1, dt);
+    }
+  }
+
+  // ------------------------------------------------------------------- frame
+  function tick(dt) {
+    animT += dt;
+    trafficT += dt;
+
+    var speed = Math.max(0, state.speed);
+    var accel = (speed - prevSpeed) / Math.max(dt, 0.001);
+    prevSpeed = speed;
+    var speedF = clamp(speed / 42, 0, 1);
+
+    // --- rodas: giro real, direção à frente, travão de mão a bloquear atrás
+    spin += (speed / 0.46) * dt;
+    steerVis = damp(steerVis, -input.steer * 0.42, 9, dt);
+
+    // --- carroçaria: mergulho, agachamento, inclinação, estrada
+    springStep(pitch, clamp(-accel * 0.0030, -0.052, 0.052) - kick * 0.8, 130, 15, dt);
+    var latG = yawVis * speed;
+    springStep(roll, clamp(-latG * 0.0028, -0.09, 0.09), 150, 14, dt);
+    bumpT += dt * (1.4 + speed * 0.5);
+    var road = (Math.sin(bumpT * 3.7) * 0.007 + Math.sin(bumpT * 9.3 + 1.3) * 0.004) * speedF;
+    springStep(heave, road, 190, 19, dt);
+
+    if (rigOK) {
+      rig.rotation.x = clamp(pitch.x, -0.17, 0.17);
+      rig.rotation.z = clamp(roll.x, -0.19, 0.19);
+      rig.position.y = clamp(heave.x, -0.1, 0.1);
+      // a atitude do corpo é do rig; só limpo o resto pequeno que o núcleo deixa
+      // aqui, para não apagar um rolamento de embate que outro módulo aplique.
+      if (Math.abs(carGroup.rotation.x) < 0.09) carGroup.rotation.x = 0;
+      if (Math.abs(carGroup.rotation.z) < 0.09) carGroup.rotation.z = 0;
+    }
+
+    for (var i = 0; i < wheels.length; i++) {
+      var w = wheels[i];
+      if (w.front) w.steer.rotation.y = steerVis;
+      if (!(w.rear && input.hand)) w.spin.rotation.x = spin;
+      var ph = bumpT * (1 + i * 0.19) + i * 1.9;
+      var travel = (Math.sin(ph * 2.3) * 0.015 + Math.sin(ph * 5.7 + 0.7) * 0.008) * speedF
+        + (w.front ? -pitch.x * 0.3 : pitch.x * 0.24)
+        + roll.x * (w.x > 0 ? -0.25 : 0.25);
+      w.steer.position.y = w.baseY + clamp(travel, -0.085, 0.085);
+    }
+
+    kick = damp(kick, 0, 7, dt);
+
+    // --- câmara
+    updateCamera(dt);
+
+    // --- trânsito vivo
+    updateTraffic(dt);
+
+    // --- água e fumo dos pneus
+    var fx = Math.sin(state.heading), fz = -Math.cos(state.heading);
+    var lx = -Math.cos(state.heading), lz = -Math.sin(state.heading);
+    var lv = UR.level || { wet: 0 };
+
+    if (lv.wet > 0.2 && speed > 6) {
+      var rate = (speed / 45) * lv.wet * 70 * budget;
+      var n = Math.floor(rate * dt + Math.random());
+      while (n-- > 0) {
+        var side = Math.random() < 0.5 ? -1 : 1;
+        spray(
+          state.x + lx * side * 1.02 + fx * -1.58,
+          state.z + lz * side * 1.02 + fz * -1.58,
+          -fx, -fz, lx * side, lz * side
+        );
+      }
+    }
+
+    if (softOn) {
+      var slip = Math.sqrt(state.slipX * state.slipX + state.slipZ * state.slipZ);
+      if ((input.hand && speed > 5) || slip > 4.5) {
+        var rate2 = (input.hand ? 36 : 20) * clamp(slip / 6 + 0.4, 0.3, 1.4) * budget;
+        var n2 = Math.floor(rate2 * dt + Math.random());
+        while (n2-- > 0) {
+          var side2 = Math.random() < 0.5 ? -1 : 1;
+          tyreSmoke(
+            state.x + lx * side2 * 1.02 + fx * -1.6,
+            state.z + lz * side2 * 1.02 + fz * -1.6,
+            -fx, -fz
+          );
+        }
+      }
+    }
+
+    sparks.update(dt);
+    if (softOn) soft.update(dt);
+
+    var scale = rendererHeight() / (2 * Math.tan(camera.fov * Math.PI / 360));
+    sparks.setScale(scale);
+    soft.setScale(scale);
+  }
+
+  function rendererHeight() {
+    var el = UR.renderer && UR.renderer.domElement;
+    return el ? el.height : 800;
+  }
+
+  // ------------------------------------------------------- correr antes do render
+  // O núcleo emite 'frame' depois de desenhar; para mexer na câmara e no carro
+  // antes do frame sair, instalo-me imediatamente antes do render.
+  var inTick = false;
+  var lastT = (window.performance && performance.now) ? performance.now() : Date.now();
+
+  function beforeRender() {
+    if (inTick) return;
+    inTick = true;
+    if (window.requestAnimationFrame) requestAnimationFrame(function () { inTick = false; });
+    else setTimeout(function () { inTick = false; }, 0);
+
+    var now = (window.performance && performance.now) ? performance.now() : Date.now();
+    var dt = (now - lastT) / 1000;
+    lastT = now;
+    if (!(dt > 0)) return;
+    tick(Math.min(0.05, Math.max(0.0005, dt)));
+  }
+
+  var composer = UR.composer;
+  if (composer && composer.render) {
+    var origComposer = composer.render.bind(composer);
+    composer.render = function () { beforeRender(); return origComposer(); };
+  }
+  if (UR.renderer && UR.renderer.render) {
+    var origRenderer = UR.renderer.render.bind(UR.renderer);
+    UR.renderer.render = function (a, b) { beforeRender(); return origRenderer(a, b); };
+  }
+
+  // ---------------------------------------------------------------- eventos
+  UR.on('collision', function (c) {
+    if (!c) return;
+    var power = clamp((c.impact || 4) / 15, 0.22, 1.5) * (c.kind === 'traffic' ? 1.15 : 0.9);
+    var fx = Math.sin(state.heading), fz = -Math.cos(state.heading);
+    var nx = c.normalX || 0;
+    var px = c.x + fx * 2.15 + nx * 0.55;
+    var pz = c.z + fz * 2.15;
+    impactAt(px, 0.78, pz, power);
+    carImpact(power * 0.75);
+    camShake = Math.min(1.4, camShake + 0.22 + power * 0.45);
+    state.shake = Math.max(state.shake, 0.26 + power * 0.3);
+  });
+
+  UR.on('level', function () {
+    sparks.clear();
+    soft.clear();
+    pitch.x = pitch.v = 0;
+    roll.x = roll.v = 0;
+    heave.x = heave.v = 0;
+    kick = 0;
+    camShake = 0;
+    camInit = false;
+    fovS = (window.innerWidth / window.innerHeight < 1) ? 74 : 62;
+    prevSpeed = 0;
+    spin = 0;
+  });
+
+  UR.on('quality', function (e) {
+    if (e && typeof e.tier === 'number') setTier(e.tier);
+  });
+
+  setTier(q && typeof q.tier === 'number' ? q.tier : 2);
+
+  // superfície mínima para diagnóstico/verificação
+  UR.anim = {
+    impact: function (p) { carImpact(p || 1); camShake = 1; impactAt(state.x, 0.8, state.z + 2.2, p || 1); },
+    setTier: setTier,
+    wheels: wheels,
+    rig: rig
+  };
+})();
 
 </script>
 </body>
