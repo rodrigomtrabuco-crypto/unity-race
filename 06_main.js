@@ -133,12 +133,20 @@ road.onBeforeRender = function (r, s, c) {
   origReflect(r, s, c);
 };
 
+// ---- game modes
+const MODES = [
+  { id: 'livre', name: 'Livre', sub: 'Bates e continuas. Só conduzes.' },
+  { id: 'sobrevivencia', name: 'Sobrevivência', sub: 'Uma batida e acaba.' },
+  { id: 'resistencia', name: 'Resistência', sub: 'Acaba quando o dano chega a 100%.' }
+];
+
 // ---- state
 const input = { steer: 0, gas: false, brake: false, hand: false };
 const state = {
   level: 0, distance: 0, speed: 0, x: 0, z: 0, flash: 0,
   best: {}, running: false, shake: 0,
-  heading: 0, slipX: 0, slipZ: 0, hitFlash: 0, hits: 0
+  heading: 0, slipX: 0, slipZ: 0, hitFlash: 0, hits: 0,
+  mode: 'livre', over: false
 };
 try { state.best = JSON.parse(localStorage.getItem('unityrace.best') || '{}'); } catch (e) { state.best = {}; }
 
@@ -244,10 +252,41 @@ function startRun(i) {
   state.slipX = 0; state.slipZ = 0;
   state.hits = 0; state.hitFlash = 0;
   state.running = true;
+  state.over = false;
+  $('gameover').classList.remove('on');
   $('menu').classList.add('hide');
   $('hud').classList.add('on');
   $('touch').classList.toggle('on', isMobile || 'ontouchstart' in window);
-  toast(`NÍVEL ${state.level + 1}`, LEVELS[state.level].name);
+  const md = MODES.find(m => m.id === state.mode) || MODES[0];
+  toast(`NÍVEL ${state.level + 1} · ${md.name.toUpperCase()}`, LEVELS[state.level].name);
+}
+
+function bestKey() { return 'unityrace.best.' + state.mode + '.' + state.level; }
+
+function endRun(reason) {
+  if (!state.running || state.over) return;
+  state.over = true;
+  state.running = false;
+  const lv = LEVELS[state.level];
+  const score = Math.floor(state.distance);
+  let best = 0;
+  try { best = parseInt(localStorage.getItem(bestKey()) || '0', 10) || 0; } catch (e) { best = 0; }
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem(bestKey(), String(best)); } catch (e) { }
+  }
+  $('goTitle').textContent = reason || 'FIM';
+  $('goScore').textContent = score + ' m';
+  $('goBest').textContent = `Nível ${state.level + 1} · ${lv.name} · melhor ${best} m`;
+  $('gameover').classList.add('on');
+  $('touch').classList.remove('on');
+  $('hud').classList.remove('on');
+}
+
+function restartRun() {
+  $('gameover').classList.remove('on');
+  state.over = false;
+  startRun(state.level);
 }
 
 function openMenu() {
@@ -262,6 +301,18 @@ function openMenu() {
 let selected = 0;
 try { selected = Math.min(parseInt(localStorage.getItem('unityrace.progress') || '0', 10) || 0, LEVEL_COUNT - 1); } catch (e) { selected = 0; }
 let chapter = Math.floor(selected / 50);
+
+function buildModeChips() {
+  const wrap = $('modes');
+  wrap.innerHTML = '';
+  MODES.forEach(m => {
+    const b = document.createElement('button');
+    b.className = 'mode' + (m.id === state.mode ? ' on' : '');
+    b.innerHTML = `<b>${m.name}</b><small>${m.sub}</small>`;
+    b.onclick = () => { state.mode = m.id; buildModeChips(); };
+    wrap.appendChild(b);
+  });
+}
 
 function buildLevelCards() {
   const wrap = $('levels');
@@ -294,6 +345,7 @@ function buildLevelCards() {
   const lv = LEVELS[selected];
   $('nextBtn').textContent = `Nível ${selected + 1} · ${lv.name}`;
   $('selInfo').textContent = `${lv.name} — ${lv.sub} · objetivo ${lv.target} m`;
+  buildModeChips();
 }
 
 $('playBtn').addEventListener('click', () => startRun(selected));
@@ -408,6 +460,12 @@ function frame() {
     // collisions (car vs traffic, kerbs, poles, buildings, parked cars) are
     // handled by the collision module (src/10_collision.js) on the 'frame' hook.
 
+    // --- game over: survival (any hit) and endurance (damage at 100%)
+    if (state.mode === 'resistencia') {
+      const dmgApi = window.UnityRace && window.UnityRace.damage;
+      if (dmgApi && typeof dmgApi.health === 'number' && dmgApi.health <= 0.002) endRun('DESTRUÍDO');
+    }
+
     // --- level complete
     if (state.distance >= lv.target) {
       state.best[state.level] = Math.max(state.best[state.level] || 0, Math.floor(state.distance));
@@ -512,12 +570,25 @@ let bootFrames = 0;
 if (params.get('autostart') === '1') startRun(parseInt(params.get('level') || '0', 10) || 0);
 
 
+// survival: the first real hit ends the run
+hooks.collision.push(function (e) {
+  if (!state.running || state.over) return;
+  if (state.mode === 'sobrevivencia' && (e.impact || 0) >= 2.5) endRun('BATESTE');
+});
+
+$('goRestart').addEventListener('click', restartRun);
+$('goMenu').addEventListener('click', () => {
+  $('gameover').classList.remove('on');
+  state.over = false;
+  openMenu();
+});
+
 // ---- public surface for specialist modules (integrated files run after this one)
 window.UnityRace = {
   version: '1.1.0',
   THREE, renderer, scene, camera, composer, bloom, cc,
   car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks, road, sky, hemi, sun, fill,
-  applyLevel, startRun, toast, emit,
+  applyLevel, startRun, toast, emit, endRun, MODES,
   on(event, fn) { (hooks[event] || (hooks[event] = [])).push(fn); return fn; },
   get level() { return LEVELS[state.level]; }
 };

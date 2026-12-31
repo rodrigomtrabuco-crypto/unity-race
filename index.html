@@ -107,6 +107,22 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
   text-transform:uppercase;cursor:pointer;color:#fff;background:linear-gradient(160deg,var(--blue),#1b45b8);
   box-shadow:0 10px 30px rgba(43,108,255,.35)}
 .btn.ghost{background:rgba(255,255,255,.06);border:1px solid rgba(150,180,255,.3);box-shadow:none}
+.modes{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 14px}
+.mode{flex:1 1 160px;text-align:left;padding:10px 12px;border-radius:12px;cursor:pointer;
+  background:rgba(18,26,44,.72);border:1px solid rgba(120,155,235,.22);color:var(--paper)}
+.mode b{display:block;font-size:13px;letter-spacing:.02em}
+.mode small{display:block;font-size:10px;color:var(--muted);margin-top:3px;line-height:1.35}
+.mode.on{border-color:var(--turq);box-shadow:inset 0 0 0 1px rgba(24,214,196,.55);background:rgba(24,60,72,.55)}
+#gameover{position:fixed;inset:0;z-index:25;display:none;place-items:center;
+  background:radial-gradient(90% 70% at 50% 30%,rgba(30,10,20,.86),rgba(4,6,12,.95))}
+#gameover.on{display:grid}
+.go-card{max-width:420px;width:calc(100% - 32px);text-align:center;padding:26px 22px;border-radius:18px;
+  background:rgba(12,18,30,.9);border:1px solid rgba(150,180,255,.25)}
+.go-card h2{margin:0 0 6px;font-size:clamp(24px,6vw,34px);letter-spacing:.06em}
+.go-card p{margin:0 0 4px;color:var(--muted);font-size:12px;letter-spacing:.08em;text-transform:uppercase}
+.go-card .score{font-size:40px;font-weight:800;margin:10px 0 2px;letter-spacing:-.02em}
+.go-card .best{font-size:11px;color:#7fe6d6;letter-spacing:.1em;text-transform:uppercase;margin-bottom:18px}
+.go-actions{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 .hint{margin-top:16px;font-size:11px;color:#7d8cab;letter-spacing:.05em;line-height:1.6}
 #loading{position:fixed;inset:0;z-index:30;display:grid;place-items:center;background:#05070d;
   transition:opacity .6s ease}
@@ -151,6 +167,7 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
     </div>
     <h1>Avenida Unity</h1>
     <p class="sub">500 níveis gerados de raiz: cidade, hora do dia, clima, piso e dificuldade mudam de nível para nível. Acelera, trava e desvia-te do trânsito. Piso molhado com reflexos, neon, luz volumétrica e correção de cor cinematográfica.</p>
+    <div class="modes" id="modes"></div>
     <div class="levels" id="levels"></div>
     <div id="selInfo"></div>
     <div class="cta">
@@ -159,6 +176,19 @@ h1{margin:0 0 6px;font-size:clamp(34px,9vw,64px);line-height:.95;letter-spacing:
     </div>
     <div class="hint">PC: W/S ou ↑/↓ para acelerar e travar, A/D ou ←/→ para virar, Espaço para travão de mão.<br>
     Telemóvel: botões no ecrã. A qualidade gráfica adapta-se sozinha ao aparelho.</div>
+  </div>
+</div>
+
+<div id="gameover">
+  <div class="go-card">
+    <p>Fim de corrida</p>
+    <h2 id="goTitle">BATESTE</h2>
+    <div class="score" id="goScore">0 m</div>
+    <div class="best" id="goBest"></div>
+    <div class="go-actions">
+      <button class="btn" id="goRestart">Recomeçar</button>
+      <button class="btn ghost" id="goMenu">Menu</button>
+    </div>
   </div>
 </div>
 
@@ -1228,12 +1258,20 @@ road.onBeforeRender = function (r, s, c) {
   origReflect(r, s, c);
 };
 
+// ---- game modes
+const MODES = [
+  { id: 'livre', name: 'Livre', sub: 'Bates e continuas. Só conduzes.' },
+  { id: 'sobrevivencia', name: 'Sobrevivência', sub: 'Uma batida e acaba.' },
+  { id: 'resistencia', name: 'Resistência', sub: 'Acaba quando o dano chega a 100%.' }
+];
+
 // ---- state
 const input = { steer: 0, gas: false, brake: false, hand: false };
 const state = {
   level: 0, distance: 0, speed: 0, x: 0, z: 0, flash: 0,
   best: {}, running: false, shake: 0,
-  heading: 0, slipX: 0, slipZ: 0, hitFlash: 0, hits: 0
+  heading: 0, slipX: 0, slipZ: 0, hitFlash: 0, hits: 0,
+  mode: 'livre', over: false
 };
 try { state.best = JSON.parse(localStorage.getItem('unityrace.best') || '{}'); } catch (e) { state.best = {}; }
 
@@ -1339,10 +1377,41 @@ function startRun(i) {
   state.slipX = 0; state.slipZ = 0;
   state.hits = 0; state.hitFlash = 0;
   state.running = true;
+  state.over = false;
+  $('gameover').classList.remove('on');
   $('menu').classList.add('hide');
   $('hud').classList.add('on');
   $('touch').classList.toggle('on', isMobile || 'ontouchstart' in window);
-  toast(`NÍVEL ${state.level + 1}`, LEVELS[state.level].name);
+  const md = MODES.find(m => m.id === state.mode) || MODES[0];
+  toast(`NÍVEL ${state.level + 1} · ${md.name.toUpperCase()}`, LEVELS[state.level].name);
+}
+
+function bestKey() { return 'unityrace.best.' + state.mode + '.' + state.level; }
+
+function endRun(reason) {
+  if (!state.running || state.over) return;
+  state.over = true;
+  state.running = false;
+  const lv = LEVELS[state.level];
+  const score = Math.floor(state.distance);
+  let best = 0;
+  try { best = parseInt(localStorage.getItem(bestKey()) || '0', 10) || 0; } catch (e) { best = 0; }
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem(bestKey(), String(best)); } catch (e) { }
+  }
+  $('goTitle').textContent = reason || 'FIM';
+  $('goScore').textContent = score + ' m';
+  $('goBest').textContent = `Nível ${state.level + 1} · ${lv.name} · melhor ${best} m`;
+  $('gameover').classList.add('on');
+  $('touch').classList.remove('on');
+  $('hud').classList.remove('on');
+}
+
+function restartRun() {
+  $('gameover').classList.remove('on');
+  state.over = false;
+  startRun(state.level);
 }
 
 function openMenu() {
@@ -1357,6 +1426,18 @@ function openMenu() {
 let selected = 0;
 try { selected = Math.min(parseInt(localStorage.getItem('unityrace.progress') || '0', 10) || 0, LEVEL_COUNT - 1); } catch (e) { selected = 0; }
 let chapter = Math.floor(selected / 50);
+
+function buildModeChips() {
+  const wrap = $('modes');
+  wrap.innerHTML = '';
+  MODES.forEach(m => {
+    const b = document.createElement('button');
+    b.className = 'mode' + (m.id === state.mode ? ' on' : '');
+    b.innerHTML = `<b>${m.name}</b><small>${m.sub}</small>`;
+    b.onclick = () => { state.mode = m.id; buildModeChips(); };
+    wrap.appendChild(b);
+  });
+}
 
 function buildLevelCards() {
   const wrap = $('levels');
@@ -1389,6 +1470,7 @@ function buildLevelCards() {
   const lv = LEVELS[selected];
   $('nextBtn').textContent = `Nível ${selected + 1} · ${lv.name}`;
   $('selInfo').textContent = `${lv.name} — ${lv.sub} · objetivo ${lv.target} m`;
+  buildModeChips();
 }
 
 $('playBtn').addEventListener('click', () => startRun(selected));
@@ -1503,6 +1585,12 @@ function frame() {
     // collisions (car vs traffic, kerbs, poles, buildings, parked cars) are
     // handled by the collision module (src/10_collision.js) on the 'frame' hook.
 
+    // --- game over: survival (any hit) and endurance (damage at 100%)
+    if (state.mode === 'resistencia') {
+      const dmgApi = window.UnityRace && window.UnityRace.damage;
+      if (dmgApi && typeof dmgApi.health === 'number' && dmgApi.health <= 0.002) endRun('DESTRUÍDO');
+    }
+
     // --- level complete
     if (state.distance >= lv.target) {
       state.best[state.level] = Math.max(state.best[state.level] || 0, Math.floor(state.distance));
@@ -1607,12 +1695,25 @@ let bootFrames = 0;
 if (params.get('autostart') === '1') startRun(parseInt(params.get('level') || '0', 10) || 0);
 
 
+// survival: the first real hit ends the run
+hooks.collision.push(function (e) {
+  if (!state.running || state.over) return;
+  if (state.mode === 'sobrevivencia' && (e.impact || 0) >= 2.5) endRun('BATESTE');
+});
+
+$('goRestart').addEventListener('click', restartRun);
+$('goMenu').addEventListener('click', () => {
+  $('gameover').classList.remove('on');
+  state.over = false;
+  openMenu();
+});
+
 // ---- public surface for specialist modules (integrated files run after this one)
 window.UnityRace = {
   version: '1.1.0',
   THREE, renderer, scene, camera, composer, bloom, cc,
   car, city, state, input, LEVELS, LEVEL_COUNT, q, hooks, road, sky, hemi, sun, fill,
-  applyLevel, startRun, toast, emit,
+  applyLevel, startRun, toast, emit, endRun, MODES,
   on(event, fn) { (hooks[event] || (hooks[event] = [])).push(fn); return fn; },
   get level() { return LEVELS[state.level]; }
 };
